@@ -1,0 +1,124 @@
+import io
+import json
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from marty_v1_data.dataset import SCHEMA_VERSION, Dataset, DatasetShard, decode_frames, task_slug
+
+TASK = "Pick up the RED cup!"
+
+
+def jpeg(color):
+    buf = io.BytesIO()
+    Image.new('RGB', (640, 360), color).save(buf, 'JPEG')
+    return buf.getvalue()
+
+
+def step(i, joint_pos=None):
+    data = jpeg((i * 20 % 256, 40, 90))
+    obs = {'camera_scene': np.asarray(Image.open(io.BytesIO(data)).convert('RGB')),
+           'joint_pos': np.array(joint_pos if joint_pos is not None else [i, 1, 2, 3, 4, 0.5], np.float32),
+           'joint_vel': np.zeros(6, np.float32)}
+    info = {'jpeg': data, 'applied_action': None, 'link_ok': True, 'state_t': 100.0 + i * 0.05,
+            'frame_t': 99.99 + i * 0.05, 'client_t': 5.0 + i * 0.05, 'frame_age_ms': 10.0, 'obs_age_ms': 3.0}
+    return obs, info
+
+
+def shard(tmp_path, n=5, max_size=50):
+    return DatasetShard(max_size, TASK, control_hz=20, gripper_present=True,
+                        calibration={'zeros': [1, 2, 3, 4, 5]}, marty_commit='abc', data_commit='def',
+                        root=str(tmp_path))
+
+
+def fill(s, actions, done=None, exclude=None, link_ok=None, joint_pos=None):
+    for i, a in enumerate(actions):
+        obs, info = step(i, joint_pos)
+        if link_ok is not None:
+            info['link_ok'] = link_ok[i]
+        s.store(obs, np.array(a, float), info, done=bool(done and done[i]),
+                exclude_action=bool(exclude and exclude[i]))
+
+
+MOVE, IDLE = [0.5, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]
+
+
+def test_task_slug():
+    assert task_slug(TASK) == "pick_up_the_red_cup"
+    assert len(task_slug("word " * 40)) <= 60
+
+
+def test_save_round_trip(tmp_path):
+    s = shard(tmp_path)
+    fill(s, [MOVE, IDLE, MOVE, IDLE, MOVE])
+    path = s.save()
+    assert path.startswith(str(tmp_path / 'pick_up_the_red_cup' / 'shard_')) and path.endswith('.npz')
+    data = np.load(path)
+    assert str(data['schema_version']) == SCHEMA_VERSION == "marty-1"
+    assert str(data['task_description']) == TASK and str(data['task_name']) == "pick_up_the_red_cup"
+    assert str(data['robot']) == "marty-v1" and str(data['done_source']) == "press"
+    decoded = decode_frames(data)
+    assert decoded.shape == (5, 360, 640, 3)
+    for i in range(5):
+        assert np.array_equal(decoded[i], step(i)[0]['camera_scene'])
+    assert list(data['idle']) == [False, True, False, True, False]
+    assert np.isnan(data['applied_action']).all()
+    assert json.loads(str(data['calibration'])) == {'zeros': [1, 2, 3, 4, 5]}
+    for key in ('joint_pos', 'joint_vel', 'action', 'done', 'exclude_action', 'link_ok', 'reward', 'state_t',
+                'frame_t', 'client_t', 'frame_age_ms', 'obs_age_ms', 'control_hz', 'gripper_present',
+                'marty_commit', 'data_commit', 'camera_jpeg', 'camera_jpeg_offsets'):
+        assert key in data.files, key
+    assert data['action'].shape == (5, 6) and data['joint_pos'].shape == (5, 6)
+
+
+def test_overrun_raises(tmp_path):
+    s = shard(tmp_path, max_size=2)
+    fill(s, [MOVE, MOVE])
+    with pytest.raises(ValueError):
+        fill(s, [MOVE])
+
+
+def loaded(tmp_path, actions, keep_idle=False, **kw):
+    s = shard(tmp_path)
+    fill(s, actions, **kw)
+    s.save()
+    d = Dataset(100, (90, 160))
+    d.load_data(str(tmp_path), keep_idle=keep_idle)
+    return d
+
+
+def test_reader_drops_idle_but_keeps_done(tmp_path):
+    actions = [MOVE] * 5 + [IDLE] * 3 + [IDLE, IDLE]
+    done = [False] * 8 + [True, True]
+    assert loaded(tmp_path, actions, done=done).mem_ctr == 7
+    assert loaded(tmp_path / 'b', actions, keep_idle=True, done=done).mem_ctr == 10
+
+
+def test_reader_reduces_frames(tmp_path):
+    d = loaded(tmp_path, [MOVE] * 3)
+    assert d.camera_scene_memory.shape[1:] == (90, 160, 3)
+
+
+def test_action_mask_excludes_done_fumble_and_link_drops(tmp_path):
+    d = loaded(tmp_path, [MOVE] * 4, done=[False, False, False, True],
+               exclude=[False, True, False, False], link_ok=[True, True, False, True])
+    assert list(d.action_ok_memory[:4]) == [True, False, False, False]
+    state, actions, mask, tasks = d.sample_batch(8)
+    assert state['camera_scene'].shape == (8, 90, 160, 3)
+    assert actions.shape == (8, 1, 6) and tasks[0] == TASK
+
+
+def test_nan_joint_names_the_shard(tmp_path):
+    s = shard(tmp_path)
+    fill(s, [MOVE], joint_pos=[np.nan, 1, 2, 3, 4, 0.5])
+    path = s.save()
+    with pytest.raises(ValueError, match=path.split('/')[-1]):
+        Dataset(10, (90, 160)).load_data(str(tmp_path))
+
+
+def test_reader_rejects_franka_shard(tmp_path):
+    (tmp_path / 'x').mkdir()
+    np.savez(tmp_path / 'x' / 'shard_old.npz', schema_version=2, action=np.zeros((1, 9)))
+    with pytest.raises(ValueError, match='marty-1'):
+        Dataset(10, (90, 160)).load_data(str(tmp_path))

@@ -1,0 +1,7 @@
+numpy
+Pillow
+pytest
+pygame-controllers @ git+https://github.com/bobcowher/pygame-controllers@v0.1.0
+# marty-gym (the env) comes from marty-v1; pin the full commit hash. Until the
+# behavior-cloning branch is pushed: pip install -e ~/c++projects/marty-v1
+# marty-gym @ git+https://github.com/bobcowher/marty-v1@<full commit hash>

@@ -1,0 +1,181 @@
+"""Marty demo shards: the writer (DatasetShard) and the reader (Dataset).
+
+One shard is one demo, an .npz under dataset/<task_slug>/. Frames are kept as the
+camera's own JPEG bytes (one byte array plus offsets): a decoded 640x360 frame is
+691 KB, its JPEG ~40 KB, and decoding gives exactly what MartyEnv returned, so nothing
+is lost and nothing is re-encoded.
+
+Every control step is recorded; `idle` marks steps whose action was all zero. The
+reader drops idle steps (except done ones) unless keep_idle=True, so by default
+training data has no stretches of standing still, as franka-kitchen-data's never did.
+
+Done, fumble (exclude_action) and link-drop (link_ok False) steps stay out of the
+action loss; done steps still reach the done head.
+"""
+import glob
+import io
+import json
+import os
+import re
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+
+import numpy as np
+from PIL import Image
+
+from marty_v1_data import frames
+
+SCHEMA_VERSION = "marty-1"
+N_ACTIONS = 6
+N_JOINTS = 6
+WORKERS = 8
+
+
+def task_slug(text):
+    """Folder name for a free-text task: lower case, runs of non-alphanumerics -> '_'."""
+    return re.sub(r'[^a-z0-9]+', '_', text.lower()).strip('_')[:60].rstrip('_')
+
+
+def decode_frames(data):
+    """(N, 360, 640, 3) uint8 from an opened shard's JPEG bytes."""
+    jpeg, offsets = data['camera_jpeg'], data['camera_jpeg_offsets']
+    out = []
+    for i in range(len(offsets) - 1):
+        with Image.open(io.BytesIO(jpeg[offsets[i]:offsets[i + 1]].tobytes())) as img:
+            out.append(np.asarray(img.convert('RGB')))
+    return np.stack(out) if out else np.zeros((0, *frames.SOURCE_SIZE, 3), np.uint8)
+
+
+class DatasetShard:
+    """One demo as it is recorded. Overrunning max_size raises: a shard is one episode."""
+
+    def __init__(self, max_size, task_description, control_hz, gripper_present, calibration,
+                 marty_commit, data_commit, root='dataset'):
+        self.mem_size = max_size
+        self.mem_ctr = 0
+        self.task_description = task_description
+        self.task_name = task_slug(task_description)
+        self.meta = {'control_hz': float(control_hz), 'gripper_present': bool(gripper_present),
+                     'calibration': json.dumps(calibration), 'marty_commit': marty_commit,
+                     'data_commit': data_commit}
+        self.root = root
+        self.jpegs = []
+        n = max_size
+        self.arrays = {
+            'joint_pos': np.zeros((n, N_JOINTS), np.float32), 'joint_vel': np.zeros((n, N_JOINTS), np.float32),
+            'action': np.zeros((n, N_ACTIONS)), 'applied_action': np.full((n, N_ACTIONS), np.nan),
+            'done': np.zeros(n, bool), 'exclude_action': np.zeros(n, bool), 'link_ok': np.ones(n, bool),
+            'idle': np.zeros(n, bool), 'reward': np.zeros(n),
+            'state_t': np.zeros(n), 'frame_t': np.zeros(n), 'client_t': np.zeros(n),
+            'frame_age_ms': np.zeros(n), 'obs_age_ms': np.zeros(n),
+        }
+
+    def __len__(self):
+        return self.mem_ctr
+
+    def store(self, obs, action, info, done, exclude_action):
+        """obs and info from MartyEnv (the observation the action was chosen from)."""
+        if self.mem_ctr >= self.mem_size:
+            raise ValueError(f"shard is full at {self.mem_size} steps")
+        i, a = self.mem_ctr, self.arrays
+        action = np.asarray(action, dtype=float)
+        self.jpegs.append(bytes(info['jpeg']))
+        a['joint_pos'][i] = obs['joint_pos']
+        a['joint_vel'][i] = obs['joint_vel']
+        a['action'][i] = action
+        if info.get('applied_action') is not None:
+            a['applied_action'][i] = info['applied_action']
+        a['done'][i] = done
+        a['exclude_action'][i] = exclude_action
+        a['link_ok'][i] = info['link_ok']
+        a['idle'][i] = not np.any(action)
+        for key in ('state_t', 'frame_t', 'client_t', 'frame_age_ms', 'obs_age_ms'):
+            a[key][i] = info[key]
+        self.mem_ctr += 1
+
+    def save(self):
+        """Write the shard (temp file, then rename, so readers never see half of one); its path."""
+        directory = os.path.join(self.root, self.task_name)
+        os.makedirs(directory, exist_ok=True)
+        filename = os.path.join(directory, f"shard_{datetime.now().strftime('%Y_%m_%d_%H_%M_%S')}.npz")
+        if os.path.exists(filename):
+            raise FileExistsError(f"{filename} already exists (shard names are second-resolution)")
+        offsets = np.zeros(len(self.jpegs) + 1, np.int64)
+        offsets[1:] = np.cumsum([len(j) for j in self.jpegs])
+        n = self.mem_ctr
+        with open(f"{filename}.tmp", 'wb') as fh:
+            np.savez(fh, schema_version=SCHEMA_VERSION, robot="marty-v1", task_name=self.task_name,
+                     task_description=self.task_description, done_source="press",
+                     camera_jpeg=np.frombuffer(b''.join(self.jpegs), np.uint8), camera_jpeg_offsets=offsets,
+                     **{k: v[:n] for k, v in self.arrays.items()}, **self.meta)
+        os.replace(f"{filename}.tmp", filename)
+        print(f"Saved {filename} ({n} steps, {os.path.getsize(filename) / 1e6:.1f} MB)")
+        return filename
+
+
+class Dataset:
+    """Every shard under a folder, frames reduced to image_size = (height, width), in memory.
+
+    sample_batch returns franka-kitchen-data's tuple, so vla2's training loop can read it
+    once its model takes non-square frames.
+    """
+
+    def __init__(self, max_size, image_size, n_actions=N_ACTIONS, n_joints=N_JOINTS, joint_offset=0.0):
+        self.mem_size = max_size
+        self.mem_ctr = 0
+        self.image_size = tuple(image_size)
+        self.joint_offset = joint_offset
+        self.camera_scene_memory = np.zeros((max_size, *self.image_size, 3), np.uint8)
+        self.joint_pos_memory = np.zeros((max_size, n_joints), np.float32)
+        self.action_memory = np.zeros((max_size, n_actions))
+        self.terminal_memory = np.zeros(max_size, bool)
+        self.task_description_memory = np.zeros(max_size, dtype=object)
+        self.episode_end_memory = np.zeros(max_size, np.int64)
+        self.action_ok_memory = np.ones(max_size, bool)
+
+    def load_data(self, path, keep_idle=False):
+        files = sorted(glob.glob(os.path.join(path, '**', '*.npz'), recursive=True))
+        with ThreadPoolExecutor(WORKERS) as pool:
+            for filename, camera, data in pool.map(lambda f: self._read(f, keep_idle), files):
+                end = self.mem_ctr + len(camera)
+                if end > self.mem_size:
+                    raise ValueError(f"{path} holds more than max_size={self.mem_size} steps; raise it")
+                i = slice(self.mem_ctr, end)
+                self.camera_scene_memory[i] = camera
+                self.joint_pos_memory[i] = data['joint_pos']
+                self.action_memory[i] = data['action']
+                self.terminal_memory[i] = data['done']
+                self.task_description_memory[i] = data['task_description']
+                self.episode_end_memory[i] = end
+                self.action_ok_memory[i] = ~(data['done'] | data['exclude_action'] | ~data['link_ok'])
+                self.mem_ctr = end
+        print(f"Loaded {len(files)} shards from {path}, {self.mem_ctr} steps in all")
+
+    def _read(self, filename, keep_idle):
+        with np.load(filename) as z:
+            if 'schema_version' not in z.files or str(z['schema_version']) != SCHEMA_VERSION:
+                raise ValueError(f"{filename} is not a {SCHEMA_VERSION} shard")
+            raw = {k: z[k] for k in z.files}
+        keep = np.ones(len(raw['action']), bool) if keep_idle else ~(raw['idle'] & ~raw['done'])
+        if np.isnan(raw['joint_pos'][keep]).any():
+            raise ValueError(f"{filename} has NaN joint readings")
+        camera = frames.resize(decode_frames(raw)[keep], self.image_size)
+        data = {k: raw[k][keep] for k in ('joint_pos', 'action', 'done', 'exclude_action', 'link_ok')}
+        data['task_description'] = str(raw['task_description'])
+        return filename, camera, data
+
+    def sample_batch(self, batch_size, chunk_size=1):
+        """As franka-kitchen-data: (state, actions (B, chunk, 6), action_mask, task descriptions)."""
+        usable = self.action_ok_memory[:self.mem_ctr] | self.terminal_memory[:self.mem_ctr]
+        batch = np.random.choice(np.flatnonzero(usable), batch_size)
+        episode_end = self.episode_end_memory[batch][:, None]
+        steps = batch[:, None] + np.arange(chunk_size)
+        action_mask = steps < episode_end
+        steps = np.minimum(steps, episode_end - 1)
+        action_mask &= self.action_ok_memory[steps]
+        joints = self.joint_pos_memory[batch]
+        state = {'camera_scene': self.camera_scene_memory[batch],
+                 'joint_pos': (joints + np.random.uniform(-self.joint_offset, self.joint_offset,
+                                                          joints.shape)).astype(np.float32),
+                 'row': batch}
+        return state, self.action_memory[steps], action_mask, list(self.task_description_memory[batch])
