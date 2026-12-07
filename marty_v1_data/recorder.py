@@ -170,6 +170,7 @@ class DemoRecorder:
         print(message)
         self.shard = None
         self.mode = 'idle'
+        self.pad.clear_presses()  # a Start pressed before the demo closed must not open the next one
         self.pad.buzz(2)
 
     def _finish(self, keep):
@@ -183,3 +184,4 @@ class DemoRecorder:
             print("Discarded.")
         self.shard = None
         self.mode = 'idle'
+        self.pad.clear_presses()  # a Start pressed before the demo closed must not open the next one

@@ -268,3 +268,34 @@ def test_homing_that_never_finishes_discards_instead_of_crashing(rig):
     rec.tick()
     assert rec.mode == 'idle' and rec.shard is None
     assert env.sessions()[-1] == 'discard' and pad.buzzes[-1] == 2
+
+
+@pytest.mark.parametrize('when', ['done_hold', 'review'])
+def test_start_pressed_before_a_demo_closes_does_not_start_the_next(rig, when):
+    env, pad, rec, _ = rig
+    start_demo(env, pad, rec)
+    rec.tick()
+    press(pad, rec, 'Start')               # done
+    if when == 'done_hold':
+        pad.presses.add('Start')           # an extra press while the done steps run
+    for _ in range(21):
+        rec.tick()
+    if when == 'review':
+        pad.presses.add('Start')           # an extra press while it homes for review
+    press(pad, rec, 'B')
+    rec.tick()                             # kept: idle again
+    for _ in range(3):
+        rec.tick()
+    assert env.sessions().count('start') == 1 and env.session['phase'] == 'idle'
+    press(pad, rec, 'Start')               # a fresh press does start the next one
+    assert env.sessions().count('start') == 2
+
+
+def test_start_pressed_during_a_discard_does_not_start_the_next(rig):
+    env, pad, rec, _ = rig
+    start_demo(env, pad, rec)
+    rec.tick()
+    pad.presses.update({'Back', 'Start'})  # Back discards; the Start is stale by then
+    rec.tick()
+    rec.tick()
+    assert env.sessions().count('start') == 1
