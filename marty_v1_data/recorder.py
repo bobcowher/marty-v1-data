@@ -164,7 +164,8 @@ class DemoRecorder:
                 self.env.send_session('held')
                 self.env.request_home()
                 self.mode = 'review'
-                print("Going home. B to keep, X to discard (or KEEP / DISCARD on the dashboard).")
+                print("Going home. Right face button to keep, left to discard (8BitDo: A / Y; Xbox: B / X), "
+                      "or KEEP / DISCARD on the dashboard.")
 
     def _drop(self, message):
         print(message)

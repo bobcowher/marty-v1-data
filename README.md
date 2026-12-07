@@ -17,12 +17,12 @@ The recorder runs on **your machine**, not on marty. It drives the arm through `
 2. Type the task on the RECORD tab, in free text: "pick up the red cup".
 3. Press **Start** on the pad, or START on the tab. The arm homes, then recording begins.
 4. Do the task. **Start** again marks it done. Keep driving or let go: 20 more steps are recorded as done. Then the arm homes by itself.
-5. **B** keeps the demo, **X** discards it (or KEEP / DISCARD on the tab). The pad buzzes once when a demo is saved, twice when it's discarded, and three times when it's saved but the network dropped out during it.
+5. The **right** face button keeps the demo, the **left** one discards it (or KEEP / DISCARD on the tab). Buttons are named by position, Xbox style: on the 8BitDo, whose labels are Nintendo's, that's **A** to keep and **Y** to discard. The pad buzzes once when a demo is saved, twice when it's discarded, and three times when it's saved but the network dropped out during it.
 
 | Pad | Does |
 |---|---|
 | Start | Start a demo (idle) / done (recording) |
-| B / X | Keep / discard (after done) |
+| Right / left face button (Xbox B / X, 8BitDo A / Y) | Keep / discard (after done) |
 | Back | Go home. During a demo, that discards it |
 | D-pad | Start or end a fumble. Its steps stay out of the action loss |
 
