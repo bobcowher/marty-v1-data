@@ -1,32 +1,12 @@
 # marty-v1-data
 
-The demo recorder for marty, and the code that defines its data. It's the marty counterpart of franka-kitchen-data. Projects consume the data; they don't own it.
+The code that defines marty's demo data: the shard format, the loader, frame resizing, stats and sync. It's the marty counterpart of franka-kitchen-data. Projects consume the data; they don't own it.
 
-The recorder runs on **your machine**, not on marty. It drives the arm through `MartyEnv` (the `marty_gym` package in marty-v1), which is the same env a policy will run in. Observations recorded here therefore have the same staleness, and actions the same network latency, as they will in deployment. Shards are written locally.
+Recording lives in marty-v1's **station** (`./station.sh` there, http://localhost:8080): a web app on the machine collecting demos, driving marty over the network through `MartyEnv`, the same env a policy will run in. It writes shards with `marty_v1_data.dataset.DatasetShard` from this repo.
 
 ## Install
 
-    conda create -n marty-v1-data python=3.12
-    conda activate marty-v1-data
-    pip install -r requirements.txt
-    pip install -e ~/c++projects/marty-v1     # marty_gym, until requirements.txt pins it
-
-## Recording
-
-1. Plug a pad into this machine and start the recorder: `./build.sh`, or `./build.sh --no-gripper` while the gripper is out. Leave it running. It connects to marty and appears on the dashboard's **RECORD** tab (http://marty.local:8080).
-2. Type the task on the RECORD tab, in free text: "pick up the red cup".
-3. Press **Start** on the pad, or START on the tab. The arm homes, then recording begins.
-4. Do the task. **Start** again marks it done. Keep driving or let go: 20 more steps are recorded as done. Then the arm homes by itself.
-5. The **right** face button keeps the demo, the **left** one discards it (or KEEP / DISCARD on the tab). Buttons are named by position, Xbox style: on the 8BitDo, whose labels are Nintendo's, that's **A** to keep and **Y** to discard. The pad buzzes once when a demo is saved, twice when it's discarded, and three times when it's saved but the network dropped out during it.
-
-| Pad | Does |
-|---|---|
-| Start | Start a demo (idle) / done (recording) |
-| Right / left face button (Xbox B / X, 8BitDo A / Y) | Keep / discard (after done) |
-| Back | Go home. During a demo, that discards it |
-| D-pad | Start or end a fumble. Its steps stay out of the action loss |
-
-The robot's own pad on marty always wins. Touch its sticks and the client's commands are ignored for as long as you're touching them. If this machine goes quiet mid-motion, the arm stops within about 100 ms.
+    pip install -e ~/pythonprojects/marty-v1-data      # or: pip install git+https://github.com/bobcowher/marty-v1-data@<hash>
 
 `scripts/sync_data.sh` pushes shards to `lab:/data/datasets/marty-v1/`. `scripts/data_stats.py` counts them.
 
