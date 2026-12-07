@@ -255,3 +255,16 @@ def test_discard_from_dashboard_mid_demo_drops_the_shard(rig):
     env.send_session('discard')
     rec.tick()
     assert rec.shard is None
+
+
+def test_homing_that_never_finishes_discards_instead_of_crashing(rig):
+    env, pad, rec, _ = rig
+
+    def stuck():
+        env.calls.append('reset')
+        raise TimeoutError("marty didn't finish homing within 60 s")
+    env.reset = stuck
+    press(pad, rec, 'Start')
+    rec.tick()
+    assert rec.mode == 'idle' and rec.shard is None
+    assert env.sessions()[-1] == 'discard' and pad.buzzes[-1] == 2

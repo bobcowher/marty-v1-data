@@ -94,7 +94,13 @@ class DemoRecorder:
     def _begin(self, session):
         self.last_episode = session['episode']
         print(f"\nDemo {self.last_episode}: {session['task']}. Homing...")
-        self.obs, self.info = self.env.reset()
+        try:
+            self.obs, self.info = self.env.reset()
+        except TimeoutError as e:  # e.g. the robot's own pad took over and cancelled homing
+            self.env.send_session('discard')
+            self.pad.clear_presses()
+            self._drop(f"{e}. Discarded.")
+            return
         self.pad.clear_presses()  # presses made while homing are stale
         state = self.info.get('state') or {}
         self.shard = DatasetShard(self.max_steps + self.done_steps + 1, session['task'],
