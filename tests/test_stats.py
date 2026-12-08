@@ -28,16 +28,19 @@ def test_summarize_counts_demos_and_time_per_task(tmp_path):
     save(tmp_path, "Open the drawer", "2026_12_07_11_00_00", [MOVE] * 20, link_drop={5})
     s = summarize(str(tmp_path), today=date(2026, 12, 7))
 
-    assert s['total'] == {'demos': 3, 'today': 2, 'seconds': 5.0}
+    stapler_bytes = sum(f.stat().st_size for f in (tmp_path / 'pick_up_the_stapler').iterdir())
+    drawer_bytes = sum(f.stat().st_size for f in (tmp_path / 'open_the_drawer').iterdir())
+    assert s['total'] == {'demos': 3, 'today': 2, 'seconds': 5.0, 'bytes': stapler_bytes + drawer_bytes}
     drawer, stapler = s['tasks']                       # sorted by task name
     assert stapler == {'task': 'pick_up_the_stapler', 'description': 'Pick up the stapler',
                        'demos': 2, 'today': 1, 'seconds': 4.0, 'mean_seconds': 2.0,
-                       'idle_frac': 10 / 80, 'fumbled': 1, 'last': '2026-12-07 10:00:00'}
+                       'idle_frac': 10 / 80, 'fumbled': 1, 'last': '2026-12-07 10:00:00',
+                       'bytes': stapler_bytes}
     assert drawer['demos'] == 1 and drawer['fumbled'] == 0   # a link drop isn't a fumble
 
 
 def test_summarize_an_empty_or_missing_root(tmp_path):
-    empty = {'total': {'demos': 0, 'today': 0, 'seconds': 0.0}, 'tasks': []}
+    empty = {'total': {'demos': 0, 'today': 0, 'seconds': 0.0, 'bytes': 0}, 'tasks': []}
     assert summarize(str(tmp_path)) == empty
     assert summarize(str(tmp_path / 'nope')) == empty
 
@@ -46,5 +49,7 @@ def test_summarize_skips_temp_files_and_sees_new_shards(tmp_path):
     save(tmp_path, "Pick up the stapler", "2026_12_07_10_00_00", [MOVE] * 20)
     (tmp_path / 'pick_up_the_stapler' / 'shard_2026_12_07_10_00_05.npz.tmp').write_bytes(b'half')
     assert summarize(str(tmp_path))['total']['demos'] == 1
+    shard = tmp_path / 'pick_up_the_stapler' / 'shard_2026_12_07_10_00_00.npz'
+    assert summarize(str(tmp_path))['total']['bytes'] == shard.stat().st_size   # not the .tmp
     save(tmp_path, "Pick up the stapler", "2026_12_07_10_01_00", [MOVE] * 20)
     assert summarize(str(tmp_path))['total']['demos'] == 2

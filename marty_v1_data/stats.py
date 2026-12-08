@@ -41,13 +41,14 @@ def _cached(path):
 
 
 def summarize(root='dataset', today=None):
-    """{'total': {demos, today, seconds}, 'tasks': [per task, sorted by name]}. Each task:
+    """{'total': {demos, today, seconds, bytes}, 'tasks': [per task, sorted by name]}. Each task:
     task (folder name), description, demos, today, seconds, mean_seconds, idle_frac,
-    fumbled (demos with a fumble mark), last ('YYYY-MM-DD HH:MM:SS')."""
+    fumbled (demos with a fumble mark), last ('YYYY-MM-DD HH:MM:SS'), bytes (on disk)."""
     today = today or date.today()
     tasks = []
     for task in sorted(os.listdir(root)) if os.path.isdir(root) else []:
-        shards = [_cached(p) for p in sorted(glob.glob(os.path.join(root, task, 'shard_*.npz')))]
+        paths = sorted(glob.glob(os.path.join(root, task, 'shard_*.npz')))
+        shards = [_cached(p) for p in paths]
         if not shards:
             continue
         steps = sum(s[1] for s in shards)
@@ -57,7 +58,8 @@ def summarize(root='dataset', today=None):
                       'seconds': seconds, 'mean_seconds': seconds / len(shards),
                       'idle_frac': sum(s[3] for s in shards) / steps if steps else 0.0,
                       'fumbled': sum(s[4] for s in shards),
-                      'last': max(s[5] for s in shards).strftime('%Y-%m-%d %H:%M:%S')})
+                      'last': max(s[5] for s in shards).strftime('%Y-%m-%d %H:%M:%S'),
+                      'bytes': sum(os.path.getsize(p) for p in paths)})
     total = {'demos': sum(t['demos'] for t in tasks), 'today': sum(t['today'] for t in tasks),
-             'seconds': sum(t['seconds'] for t in tasks)}
+             'seconds': sum(t['seconds'] for t in tasks), 'bytes': sum(t['bytes'] for t in tasks)}
     return {'total': total, 'tasks': tasks}
