@@ -39,6 +39,6 @@ From the repo root, `dataset` is a symlink to `/data/datasets/marty-v1`. Each sh
 `Dataset(max_size, image_size=(180, 320)).load_data("dataset")`, then `sample_batch(batch, chunk_size)`, returning franka-kitchen-data's tuple.
 
 - Frames are never cropped. Reductions are whole-number ratios of 360x640 only: (180, 320), (90, 160), (72, 128), (45, 80), (36, 64). `resize_vlm` is the one fractional path, for a pretrained model's input size.
-- `load_data(path, idle_fraction=0.0)` keeps that fraction (0 to 1) of each shard's idle steps, picked at random but the same every load. The default drops them all, so training data has no stretches of standing still. Done steps are always kept.
+- `load_data(path, keep_idle=0.0)` keeps that fraction (0 to 1) of each shard's idle steps, picked at random but the same every load. The default drops them all, so training data has no stretches of standing still. Done steps are always kept.
 - Done, fumble and link-drop steps stay out of the action loss. Done steps still reach the done head.
 - vla2 currently assumes square 896 frames. It needs non-square image support before it can train on these shards.

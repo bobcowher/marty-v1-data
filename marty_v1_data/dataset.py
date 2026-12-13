@@ -6,7 +6,7 @@ camera's own JPEG bytes (one byte array plus offsets): a decoded 640x360 frame i
 is lost and nothing is re-encoded.
 
 Every control step is recorded; `idle` marks steps whose action was all zero. The
-reader keeps idle_fraction of the idle steps (done ones always stay), 0 by default, so
+reader keeps the keep_idle share of the idle steps (done ones always stay), 0 by default, so
 default training data has no stretches of standing still, as franka-kitchen-data's never
 did. Which idle steps survive is random but fixed per shard, so a run can be repeated.
 
@@ -152,13 +152,13 @@ class Dataset:
         self.episode_end_memory = np.zeros(max_size, np.int64)
         self.action_ok_memory = np.ones(max_size, bool)
 
-    def load_data(self, path, idle_fraction=0.0):
-        """Load every shard under path, keeping idle_fraction (0 to 1) of each shard's idle steps."""
-        if not 0.0 <= idle_fraction <= 1.0:
-            raise ValueError(f"idle_fraction must be between 0 and 1, got {idle_fraction}")
+    def load_data(self, path, keep_idle=0.0):
+        """Load every shard under path, keeping keep_idle (0 to 1) of each shard's idle steps."""
+        if not 0.0 <= keep_idle <= 1.0:
+            raise ValueError(f"keep_idle must be between 0 and 1, got {keep_idle}")
         files = sorted(glob.glob(os.path.join(path, '**', '*.npz'), recursive=True))
         with ThreadPoolExecutor(WORKERS) as pool:
-            for filename, camera, data in pool.map(lambda f: self._read(f, idle_fraction), files):
+            for filename, camera, data in pool.map(lambda f: self._read(f, keep_idle), files):
                 end = self.mem_ctr + len(camera)
                 if end > self.mem_size:
                     raise ValueError(f"{path} holds more than max_size={self.mem_size} steps; raise it")
@@ -180,12 +180,12 @@ class Dataset:
             self.phrases[description] = {'train': [description] + [p for p in extra['train'] if p != description],
                                          'eval': extra['eval']}
 
-    def _read(self, filename, idle_fraction):
+    def _read(self, filename, keep_idle):
         with np.load(filename) as z:
             if 'schema_version' not in z.files or str(z['schema_version']) != SCHEMA_VERSION:
                 raise ValueError(f"{filename} is not a {SCHEMA_VERSION} shard")
             raw = {k: z[k] for k in z.files}
-        keep = keep_mask(raw['idle'] & ~raw['done'], idle_fraction, os.path.basename(filename))
+        keep = keep_mask(raw['idle'] & ~raw['done'], keep_idle, os.path.basename(filename))
         if np.isnan(raw['joint_pos'][keep]).any():
             raise ValueError(f"{filename} has NaN joint readings")
         camera = frames.resize(decode_frames(raw)[keep], self.image_size)
