@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from marty_v1_data.dataset import SCHEMA_VERSION, Dataset, DatasetShard, decode_frames, task_slug
+from marty_v1_data.dataset import SCHEMA_VERSION, Dataset, DatasetShard, decode_frames, keep_mask, task_slug
 
 TASK = "Pick up the RED cup!"
 
@@ -79,12 +79,12 @@ def test_overrun_raises(tmp_path):
         fill(s, [MOVE])
 
 
-def loaded(tmp_path, actions, keep_idle=False, **kw):
+def loaded(tmp_path, actions, idle_fraction=0.0, **kw):
     s = shard(tmp_path)
     fill(s, actions, **kw)
     s.save()
     d = Dataset(100, (90, 160))
-    d.load_data(str(tmp_path), keep_idle=keep_idle)
+    d.load_data(str(tmp_path), idle_fraction=idle_fraction)
     return d
 
 
@@ -92,7 +92,28 @@ def test_reader_drops_idle_but_keeps_done(tmp_path):
     actions = [MOVE] * 5 + [IDLE] * 3 + [IDLE, IDLE]
     done = [False] * 8 + [True, True]
     assert loaded(tmp_path, actions, done=done).mem_ctr == 7
-    assert loaded(tmp_path / 'b', actions, keep_idle=True, done=done).mem_ctr == 10
+    assert loaded(tmp_path / 'b', actions, idle_fraction=1.0, done=done).mem_ctr == 10
+
+
+def test_reader_keeps_a_fraction_of_idle(tmp_path):
+    actions = [MOVE] * 5 + [IDLE] * 10
+    d = loaded(tmp_path, actions, idle_fraction=0.2)
+    assert d.mem_ctr == 7
+    assert (d.action_memory[:d.mem_ctr].any(axis=1)).sum() == 5
+
+
+def test_idle_fraction_out_of_range(tmp_path):
+    with pytest.raises(ValueError):
+        loaded(tmp_path, [MOVE], idle_fraction=1.5)
+
+
+def test_keep_mask_is_repeatable_and_exact():
+    idle = np.array([False] * 10 + [True] * 100)
+    a = keep_mask(idle, 0.25, 'shard_x.npz')
+    assert a.sum() == 10 + 25 and a[:10].all()
+    assert (a == keep_mask(idle, 0.25, 'shard_x.npz')).all()
+    assert keep_mask(idle, 0.0, 'shard_x.npz').sum() == 10
+    assert keep_mask(idle, 1.0, 'shard_x.npz').all()
 
 
 def test_reader_reduces_frames(tmp_path):
