@@ -26,6 +26,7 @@ import numpy as np
 from PIL import Image
 
 from marty_v1_data import frames
+from marty_v1_data.phrases import read_phrases
 
 SCHEMA_VERSION = "marty-1"
 N_ACTIONS = 6
@@ -133,8 +134,13 @@ class Dataset:
     once its model takes non-square frames.
     """
 
-    def __init__(self, max_size, image_size, n_actions=N_ACTIONS, n_joints=N_JOINTS, joint_offset=0.0):
+    def __init__(self, max_size, image_size, n_actions=N_ACTIONS, n_joints=N_JOINTS, joint_offset=0.0,
+                 vary_phrases=True):
+        """vary_phrases: each sample's task text is a random training phrase for its task
+        (the stored description or one from the task's phrases.json) instead of the description."""
         self.mem_size = max_size
+        self.vary_phrases = vary_phrases
+        self.phrases = {}  # description -> {'train': [description, ...], 'eval': [...]}
         self.mem_ctr = 0
         self.image_size = tuple(image_size)
         self.joint_offset = joint_offset
@@ -162,10 +168,17 @@ class Dataset:
                 self.action_memory[i] = data['action']
                 self.terminal_memory[i] = data['done']
                 self.task_description_memory[i] = data['task_description']
+                self._add_phrases(data['task_description'], os.path.dirname(filename))
                 self.episode_end_memory[i] = end
                 self.action_ok_memory[i] = ~(data['done'] | data['exclude_action'] | ~data['link_ok'])
                 self.mem_ctr = end
         print(f"Loaded {len(files)} shards from {path}, {self.mem_ctr} steps in all")
+
+    def _add_phrases(self, description, task_dir):
+        if description not in self.phrases:
+            extra = read_phrases(task_dir)
+            self.phrases[description] = {'train': [description] + [p for p in extra['train'] if p != description],
+                                         'eval': extra['eval']}
 
     def _read(self, filename, idle_fraction):
         with np.load(filename) as z:
@@ -194,4 +207,7 @@ class Dataset:
                  'joint_pos': (joints + np.random.uniform(-self.joint_offset, self.joint_offset,
                                                           joints.shape)).astype(np.float32),
                  'row': batch}
-        return state, self.action_memory[steps], action_mask, list(self.task_description_memory[batch])
+        tasks = list(self.task_description_memory[batch])
+        if self.vary_phrases:
+            tasks = [str(np.random.choice(self.phrases[t]['train'])) for t in tasks]
+        return state, self.action_memory[steps], action_mask, tasks

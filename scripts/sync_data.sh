@@ -1,7 +1,7 @@
 #!/bin/bash
 # Make lab's copy of the demo shards match this machine's: new shards go up, shards
-# deleted here are deleted there (after you confirm the list). Only shard_*.npz files are
-# touched; anything else on lab is left alone.
+# deleted here are deleted there (after you confirm the list). Only shard_*.npz and
+# phrases.json files are touched; anything else on lab is left alone.
 #
 #   scripts/sync_data.sh            push, ask before deleting anything on lab
 #   scripts/sync_data.sh --yes      push and delete without asking
@@ -28,8 +28,8 @@ count=$(find "$LOCAL" -name 'shard_*.npz' -type f | wc -l)
 
 if [[ "$REMOTE" =~ ^[^/]+: ]]; then ssh "${REMOTE%%:*}" mkdir -p "${REMOTE#*:}"; else mkdir -p "$REMOTE"; fi
 
-# Shards and the task folders holding them; nothing else is sent, compared or deleted
-FILTER=(--include='*/' --include='shard_*.npz' --exclude='*' --prune-empty-dirs)
+# Shards, each task's phrases.json and the folders holding them; nothing else is sent, compared or deleted
+FILTER=(--include='*/' --include='shard_*.npz' --include='phrases.json' --exclude='*' --prune-empty-dirs)
 plan=$(rsync -a --delete --dry-run --itemize-changes "${FILTER[@]}" "$LOCAL" "$REMOTE")
 sends=$(grep -E '^[<>]f' <<<"$plan" | awk '{print $2}' || true)
 deletes=$(grep -E '^\*deleting .*\.npz$' <<<"$plan" | awk '{print $2}' || true)

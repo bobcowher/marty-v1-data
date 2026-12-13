@@ -83,3 +83,33 @@ def test_rename_leaves_no_temp_files(tmp_path):
     save(tmp_path, "A", "2026_12_07_10_00_00", [MOVE] * 5)
     rename_task(str(tmp_path), 'a', "C")
     assert [f for _, _, fs in os.walk(tmp_path) for f in fs if f.endswith('.tmp')] == []
+
+
+def test_phrases_move_with_the_task(tmp_path):
+    from marty_v1_data.phrases import read_phrases, write_phrases
+    save(tmp_path, "Pick up the purple cube", "2026_12_07_10_00_00", [MOVE] * 5)
+    write_phrases(str(tmp_path / 'pick_up_the_purple_cube'), ["Grab the purple cube"], ["Lift the purple cube"])
+    rename_task(str(tmp_path), 'pick_up_the_purple_cube', "Pick up the purple block")
+    assert not (tmp_path / 'pick_up_the_purple_cube').exists()
+    assert read_phrases(str(tmp_path / 'pick_up_the_purple_block')) == {'train': ["Grab the purple cube"],
+                                                                        'eval': ["Lift the purple cube"]}
+
+
+def test_merging_combines_both_tasks_phrases(tmp_path):
+    from marty_v1_data.phrases import read_phrases, write_phrases
+    save(tmp_path, "Pick up the purple cube", "2026_12_07_10_00_00", [MOVE] * 5)
+    save(tmp_path, "Pick up the purple block", "2026_12_07_11_00_00", [MOVE] * 5)
+    write_phrases(str(tmp_path / 'pick_up_the_purple_cube'), ["Grab the purple cube", "Take it"], [])
+    write_phrases(str(tmp_path / 'pick_up_the_purple_block'), ["Grab the purple block"], ["Take it"])
+    rename_task(str(tmp_path), 'pick_up_the_purple_cube', "Pick up the purple block")
+    assert not (tmp_path / 'pick_up_the_purple_cube').exists()
+    assert read_phrases(str(tmp_path / 'pick_up_the_purple_block')) == {
+        'train': ["Grab the purple block", "Grab the purple cube"], 'eval': ["Take it"]}
+
+
+def test_rewording_in_place_keeps_the_phrases(tmp_path):
+    from marty_v1_data.phrases import read_phrases, write_phrases
+    save(tmp_path, "Pick up the cup", "2026_12_07_10_00_00", [MOVE] * 5)
+    write_phrases(str(tmp_path / 'pick_up_the_cup'), ["Grab the cup"], [])
+    rename_task(str(tmp_path), 'pick_up_the_cup', "Pick up the CUP")
+    assert read_phrases(str(tmp_path / 'pick_up_the_cup')) == {'train': ["Grab the cup"], 'eval': []}

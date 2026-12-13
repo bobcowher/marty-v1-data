@@ -143,3 +143,39 @@ def test_reader_rejects_franka_shard(tmp_path):
     np.savez(tmp_path / 'x' / 'shard_old.npz', schema_version=2, action=np.zeros((1, 9)))
     with pytest.raises(ValueError, match='marty-1'):
         Dataset(10, (90, 160)).load_data(str(tmp_path))
+
+
+def with_phrases(tmp_path, vary=True):
+    from marty_v1_data.phrases import write_phrases
+    s = shard(tmp_path)
+    fill(s, [MOVE] * 5)
+    s.save()
+    write_phrases(str(tmp_path / 'pick_up_the_red_cup'), ["Grab the red cup", "Lift the red cup"], ["Take the red cup"])
+    d = Dataset(100, (90, 160), vary_phrases=vary)
+    d.load_data(str(tmp_path))
+    return d
+
+
+def test_batches_draw_from_the_description_and_train_phrases_never_eval(tmp_path):
+    np.random.seed(0)
+    d = with_phrases(tmp_path)
+    seen = set()
+    for _ in range(20):
+        seen.update(d.sample_batch(16)[3])
+    assert seen == {TASK, "Grab the red cup", "Lift the red cup"}
+
+
+def test_vary_phrases_off_keeps_the_stored_description(tmp_path):
+    d = with_phrases(tmp_path, vary=False)
+    assert set(d.sample_batch(64)[3]) == {TASK}
+
+
+def test_dataset_lists_each_tasks_phrases_for_eval(tmp_path):
+    d = with_phrases(tmp_path)
+    assert d.phrases == {TASK: {'train': [TASK, "Grab the red cup", "Lift the red cup"], 'eval': ["Take the red cup"]}}
+
+
+def test_a_task_without_phrases_trains_on_its_description(tmp_path):
+    d = loaded(tmp_path, [MOVE] * 5)
+    assert set(d.sample_batch(16)[3]) == {TASK}
+    assert d.phrases == {TASK: {'train': [TASK], 'eval': []}}

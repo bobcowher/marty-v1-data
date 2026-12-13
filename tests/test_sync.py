@@ -80,3 +80,15 @@ def test_status_reports_without_changing_anything(tmp_path):
     assert r.returncode == 0, r.stderr
     assert 'cup/shard_1.npz' in r.stdout and 'cup/shard_old.npz' in r.stdout
     assert files(remote) == ['cup/shard_old.npz']
+
+
+def test_phrases_go_to_lab_and_edits_follow(tmp_path):
+    local, remote = tmp_path / 'local', tmp_path / 'remote'
+    shard(local, 'cup', 'shard_1.npz')
+    (local / 'cup' / 'phrases.json').write_text('{"train": ["Grab the cup"], "eval": []}')
+    r = sync(local, remote)
+    assert r.returncode == 0, r.stderr
+    assert files(remote) == ['cup/phrases.json', 'cup/shard_1.npz']
+    (local / 'cup' / 'phrases.json').write_text('{"train": [], "eval": []}')
+    assert sync(local, remote).returncode == 0
+    assert (remote / 'cup' / 'phrases.json').read_text() == '{"train": [], "eval": []}'
