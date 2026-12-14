@@ -124,13 +124,11 @@ class Dataset:
     """
 
     def __init__(self, max_size, image_size, n_actions=N_ACTIONS, n_joints=N_JOINTS, joint_offset=0.0,
-                 vary_phrases=True, augment=False):
+                 vary_phrases=True):
         """vary_phrases: each sample's task text is a random training phrase for its task
-        (the stored description or one from the task's phrases.json) instead of the description.
-        augment: each sampled frame is shifted and colour-jittered (see sample_batch)."""
+        (the stored description or one from the task's phrases.json) instead of the description."""
         self.mem_size = max_size
         self.vary_phrases = vary_phrases
-        self.augment = augment
         self.phrases = {}  # description -> {'train': [description, ...], 'eval': [...]}
         self.mem_ctr = 0
         self.image_size = tuple(image_size)
@@ -190,8 +188,9 @@ class Dataset:
         data['task_description'] = str(raw['task_description'])
         return filename, camera, data
 
-    def sample_batch(self, batch_size, chunk_size=1):
-        """As franka-kitchen-data: (state, actions (B, chunk, 6), action_mask, task descriptions)."""
+    def sample_batch(self, batch_size, chunk_size=1, augment=False):
+        """As franka-kitchen-data: (state, actions (B, chunk, 6), action_mask, task descriptions).
+        augment: shift and colour-jitter each frame, for training batches; the buffer is never changed."""
         usable = self.action_ok_memory[:self.mem_ctr] | self.terminal_memory[:self.mem_ctr]
         batch = np.random.choice(np.flatnonzero(usable), batch_size)
         episode_end = self.episode_end_memory[batch][:, None]
@@ -201,7 +200,7 @@ class Dataset:
         action_mask &= self.action_ok_memory[steps]
         joints = self.joint_pos_memory[batch]
         images = self.camera_scene_memory[batch]
-        if self.augment:
+        if augment:
             # The real-robot stand-in for the sim's CameraJitter: a real frame can't be re-rendered
             # from another camera pose, so each one is shifted up to 8 px each way (edge-padded, as
             # in DrQ and Diffusion Policy) and its brightness, contrast and saturation scaled by
