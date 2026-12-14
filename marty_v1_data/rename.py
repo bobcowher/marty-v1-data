@@ -3,7 +3,7 @@
 Each shard is rewritten to a temp file in the destination and renamed into place before
 the original is removed, so an interrupted rename leaves every demo readable, relabelled
 or not. Shard filenames (their timestamps) are kept. Renaming onto a task that already
-exists merges the two.
+exists merges the two, phrases.json included.
 """
 import glob
 import os
@@ -11,6 +11,7 @@ import os
 import numpy as np
 
 from marty_v1_data.dataset import task_slug
+from marty_v1_data.phrases import FILE as PHRASES_FILE, merge_phrases, read_phrases, write_phrases
 
 
 def rename_task(root, old_task, new_description):
@@ -47,6 +48,11 @@ def rename_task(root, old_task, new_description):
         if moving:
             os.remove(os.path.join(src, name))
 
+    src_phrases = os.path.join(src, PHRASES_FILE)
+    if moving and os.path.exists(src_phrases):  # the phrases follow the demos; a merge keeps both lists
+        phrases = merge_phrases(read_phrases(dst), read_phrases(src))
+        write_phrases(dst, phrases['train'], phrases['eval'])
+        os.remove(src_phrases)
     if moving and not os.listdir(src):
         os.rmdir(src)
     return {'task': new_task, 'moved': len(names), 'merged': merged}

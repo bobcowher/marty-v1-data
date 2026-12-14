@@ -6,8 +6,9 @@ camera's own JPEG bytes (one byte array plus offsets): a decoded 640x360 frame i
 is lost and nothing is re-encoded.
 
 Every control step is recorded; `idle` marks steps whose action was all zero. The
-reader drops idle steps (except done ones) unless keep_idle=True, so by default
-training data has no stretches of standing still, as franka-kitchen-data's never did.
+reader keeps the keep_idle share of the idle steps (done ones always stay), 0 by default, so
+default training data has no stretches of standing still, as franka-kitchen-data's never
+did. Which idle steps survive is random but fixed per shard, so a run can be repeated.
 
 Done, fumble (exclude_action) and link-drop (link_ok False) steps stay out of the
 action loss; done steps still reach the done head.
@@ -17,6 +18,7 @@ import io
 import json
 import os
 import re
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
@@ -24,6 +26,7 @@ import numpy as np
 from PIL import Image
 
 from marty_v1_data import frames
+from marty_v1_data.phrases import read_phrases
 
 SCHEMA_VERSION = "marty-1"
 N_ACTIONS = 6
@@ -120,8 +123,13 @@ class Dataset:
     once its model takes non-square frames.
     """
 
-    def __init__(self, max_size, image_size, n_actions=N_ACTIONS, n_joints=N_JOINTS, joint_offset=0.0):
+    def __init__(self, max_size, image_size, n_actions=N_ACTIONS, n_joints=N_JOINTS, joint_offset=0.0,
+                 vary_phrases=True):
+        """vary_phrases: each sample's task text is a random training phrase for its task
+        (the stored description or one from the task's phrases.json) instead of the description."""
         self.mem_size = max_size
+        self.vary_phrases = vary_phrases
+        self.phrases = {}  # description -> {'train': [description, ...], 'eval': [...]}
         self.mem_ctr = 0
         self.image_size = tuple(image_size)
         self.joint_offset = joint_offset
@@ -133,7 +141,10 @@ class Dataset:
         self.episode_end_memory = np.zeros(max_size, np.int64)
         self.action_ok_memory = np.ones(max_size, bool)
 
-    def load_data(self, path, keep_idle=False):
+    def load_data(self, path, keep_idle=0.0):
+        """Load every shard under path, keeping keep_idle (0 to 1) of each shard's idle steps."""
+        if not 0.0 <= keep_idle <= 1.0:
+            raise ValueError(f"keep_idle must be between 0 and 1, got {keep_idle}")
         files = sorted(glob.glob(os.path.join(path, '**', '*.npz'), recursive=True))
         with ThreadPoolExecutor(WORKERS) as pool:
             for filename, camera, data in pool.map(lambda f: self._read(f, keep_idle), files):
@@ -146,17 +157,30 @@ class Dataset:
                 self.action_memory[i] = data['action']
                 self.terminal_memory[i] = data['done']
                 self.task_description_memory[i] = data['task_description']
+                self._add_phrases(data['task_description'], os.path.dirname(filename))
                 self.episode_end_memory[i] = end
                 self.action_ok_memory[i] = ~(data['done'] | data['exclude_action'] | ~data['link_ok'])
                 self.mem_ctr = end
         print(f"Loaded {len(files)} shards from {path}, {self.mem_ctr} steps in all")
+
+    def _add_phrases(self, description, task_dir):
+        if description not in self.phrases:
+            extra = read_phrases(task_dir)
+            self.phrases[description] = {'train': [description] + [p for p in extra['train'] if p != description],
+                                         'eval': extra['eval']}
 
     def _read(self, filename, keep_idle):
         with np.load(filename) as z:
             if 'schema_version' not in z.files or str(z['schema_version']) != SCHEMA_VERSION:
                 raise ValueError(f"{filename} is not a {SCHEMA_VERSION} shard")
             raw = {k: z[k] for k in z.files}
-        keep = np.ones(len(raw['action']), bool) if keep_idle else ~(raw['idle'] & ~raw['done'])
+        # Every non-idle step plus round(keep_idle * idle count) idle ones. The generator is seeded
+        # by the shard's file name, so the same idle steps are picked on every load.
+        idle = raw['idle'] & ~raw['done']
+        idle_steps = np.flatnonzero(idle)
+        rng = np.random.default_rng(zlib.crc32(os.path.basename(filename).encode()))
+        keep = ~idle
+        keep[rng.choice(idle_steps, int(round(keep_idle * len(idle_steps))), replace=False)] = True
         if np.isnan(raw['joint_pos'][keep]).any():
             raise ValueError(f"{filename} has NaN joint readings")
         camera = frames.resize(decode_frames(raw)[keep], self.image_size)
@@ -178,4 +202,7 @@ class Dataset:
                  'joint_pos': (joints + np.random.uniform(-self.joint_offset, self.joint_offset,
                                                           joints.shape)).astype(np.float32),
                  'row': batch}
-        return state, self.action_memory[steps], action_mask, list(self.task_description_memory[batch])
+        tasks = list(self.task_description_memory[batch])
+        if self.vary_phrases:
+            tasks = [str(np.random.choice(self.phrases[t]['train'])) for t in tasks]
+        return state, self.action_memory[steps], action_mask, tasks

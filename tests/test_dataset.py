@@ -79,7 +79,7 @@ def test_overrun_raises(tmp_path):
         fill(s, [MOVE])
 
 
-def loaded(tmp_path, actions, keep_idle=False, **kw):
+def loaded(tmp_path, actions, keep_idle=0.0, **kw):
     s = shard(tmp_path)
     fill(s, actions, **kw)
     s.save()
@@ -92,7 +92,33 @@ def test_reader_drops_idle_but_keeps_done(tmp_path):
     actions = [MOVE] * 5 + [IDLE] * 3 + [IDLE, IDLE]
     done = [False] * 8 + [True, True]
     assert loaded(tmp_path, actions, done=done).mem_ctr == 7
-    assert loaded(tmp_path / 'b', actions, keep_idle=True, done=done).mem_ctr == 10
+    assert loaded(tmp_path / 'b', actions, keep_idle=1.0, done=done).mem_ctr == 10
+
+
+def test_reader_keeps_a_fraction_of_idle(tmp_path):
+    actions = [MOVE] * 5 + [IDLE] * 10
+    d = loaded(tmp_path, actions, keep_idle=0.2)
+    assert d.mem_ctr == 7
+    assert (d.action_memory[:d.mem_ctr].any(axis=1)).sum() == 5
+
+
+def test_keep_idle_out_of_range(tmp_path):
+    with pytest.raises(ValueError):
+        loaded(tmp_path, [MOVE], keep_idle=1.5)
+
+
+def test_reader_keeps_the_same_idle_steps_every_load(tmp_path):
+    s = shard(tmp_path)
+    fill(s, [MOVE] * 10 + [IDLE] * 40)
+    s.save()
+    picks = []
+    for _ in range(2):
+        d = Dataset(100, (90, 160))
+        d.load_data(str(tmp_path), keep_idle=0.25)
+        picks.append(d.joint_pos_memory[:d.mem_ctr, 0])  # joint 0 is the step number in fill()
+    assert len(picks[0]) == 10 + 10
+    assert (picks[0][:10] == np.arange(10)).all()
+    assert (picks[0] == picks[1]).all()
 
 
 def test_reader_reduces_frames(tmp_path):
@@ -122,3 +148,39 @@ def test_reader_rejects_franka_shard(tmp_path):
     np.savez(tmp_path / 'x' / 'shard_old.npz', schema_version=2, action=np.zeros((1, 9)))
     with pytest.raises(ValueError, match='marty-1'):
         Dataset(10, (90, 160)).load_data(str(tmp_path))
+
+
+def with_phrases(tmp_path, vary=True):
+    from marty_v1_data.phrases import write_phrases
+    s = shard(tmp_path)
+    fill(s, [MOVE] * 5)
+    s.save()
+    write_phrases(str(tmp_path / 'pick_up_the_red_cup'), ["Grab the red cup", "Lift the red cup"], ["Take the red cup"])
+    d = Dataset(100, (90, 160), vary_phrases=vary)
+    d.load_data(str(tmp_path))
+    return d
+
+
+def test_batches_draw_from_the_description_and_train_phrases_never_eval(tmp_path):
+    np.random.seed(0)
+    d = with_phrases(tmp_path)
+    seen = set()
+    for _ in range(20):
+        seen.update(d.sample_batch(16)[3])
+    assert seen == {TASK, "Grab the red cup", "Lift the red cup"}
+
+
+def test_vary_phrases_off_keeps_the_stored_description(tmp_path):
+    d = with_phrases(tmp_path, vary=False)
+    assert set(d.sample_batch(64)[3]) == {TASK}
+
+
+def test_dataset_lists_each_tasks_phrases_for_eval(tmp_path):
+    d = with_phrases(tmp_path)
+    assert d.phrases == {TASK: {'train': [TASK, "Grab the red cup", "Lift the red cup"], 'eval': ["Take the red cup"]}}
+
+
+def test_a_task_without_phrases_trains_on_its_description(tmp_path):
+    d = loaded(tmp_path, [MOVE] * 5)
+    assert set(d.sample_batch(16)[3]) == {TASK}
+    assert d.phrases == {TASK: {'train': [TASK], 'eval': []}}
