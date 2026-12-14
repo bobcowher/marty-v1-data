@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from marty_v1_data.dataset import SCHEMA_VERSION, Dataset, DatasetShard, decode_frames, task_slug
+from marty_v1_data import SCHEMA_VERSION, Dataset
 
 TASK = "Pick up the RED cup!"
 
@@ -27,9 +27,9 @@ def step(i, joint_pos=None):
 
 
 def shard(tmp_path, n=5, max_size=50):
-    return DatasetShard(max_size, TASK, control_hz=20, gripper_present=True,
-                        calibration={'zeros': [1, 2, 3, 4, 5]}, marty_commit='abc', data_commit='def',
-                        root=str(tmp_path))
+    return Dataset(str(tmp_path)).new_shard(TASK, max_size, control_hz=20, gripper_present=True,
+                                            calibration={'zeros': [1, 2, 3, 4, 5]}, marty_commit='abc',
+                                            data_commit='def')
 
 
 def fill(s, actions, done=None, exclude=None, link_ok=None, joint_pos=None):
@@ -45,8 +45,8 @@ MOVE, IDLE = [0.5, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]
 
 
 def test_task_slug():
-    assert task_slug(TASK) == "pick_up_the_red_cup"
-    assert len(task_slug("word " * 40)) <= 60
+    assert Dataset.task_slug(TASK) == "pick_up_the_red_cup"
+    assert len(Dataset.task_slug("word " * 40)) <= 60
 
 
 def test_save_round_trip(tmp_path):
@@ -58,7 +58,7 @@ def test_save_round_trip(tmp_path):
     assert str(data['schema_version']) == SCHEMA_VERSION == "marty-1"
     assert str(data['task_description']) == TASK and str(data['task_name']) == "pick_up_the_red_cup"
     assert str(data['robot']) == "marty-v1" and str(data['done_source']) == "press"
-    decoded = decode_frames(data)
+    decoded = Dataset.decode_frames(data)
     assert decoded.shape == (5, 360, 640, 3)
     for i in range(5):
         assert np.array_equal(decoded[i], step(i)[0]['camera_scene'])
@@ -83,8 +83,8 @@ def loaded(tmp_path, actions, keep_idle=0.0, **kw):
     s = shard(tmp_path)
     fill(s, actions, **kw)
     s.save()
-    d = Dataset(100, (90, 160))
-    d.load_data(str(tmp_path), keep_idle=keep_idle)
+    d = Dataset(str(tmp_path))
+    d.load(100, (90, 160), keep_idle=keep_idle)
     return d
 
 
@@ -113,8 +113,8 @@ def test_reader_keeps_the_same_idle_steps_every_load(tmp_path):
     s.save()
     picks = []
     for _ in range(2):
-        d = Dataset(100, (90, 160))
-        d.load_data(str(tmp_path), keep_idle=0.25)
+        d = Dataset(str(tmp_path))
+        d.load(100, (90, 160), keep_idle=0.25)
         picks.append(d.joint_pos_memory[:d.mem_ctr, 0])  # joint 0 is the step number in fill()
     assert len(picks[0]) == 10 + 10
     assert (picks[0][:10] == np.arange(10)).all()
@@ -140,24 +140,23 @@ def test_nan_joint_names_the_shard(tmp_path):
     fill(s, [MOVE], joint_pos=[np.nan, 1, 2, 3, 4, 0.5])
     path = s.save()
     with pytest.raises(ValueError, match=path.split('/')[-1]):
-        Dataset(10, (90, 160)).load_data(str(tmp_path))
+        Dataset(str(tmp_path)).load(10, (90, 160))
 
 
 def test_reader_rejects_franka_shard(tmp_path):
     (tmp_path / 'x').mkdir()
     np.savez(tmp_path / 'x' / 'shard_old.npz', schema_version=2, action=np.zeros((1, 9)))
     with pytest.raises(ValueError, match='marty-1'):
-        Dataset(10, (90, 160)).load_data(str(tmp_path))
+        Dataset(str(tmp_path)).load(10, (90, 160))
 
 
-def with_phrases(tmp_path, vary=True):
-    from marty_v1_data.phrases import write_phrases
+def with_phrases(tmp_path):
     s = shard(tmp_path)
     fill(s, [MOVE] * 5)
     s.save()
-    write_phrases(str(tmp_path / 'pick_up_the_red_cup'), ["Grab the red cup", "Lift the red cup"], ["Take the red cup"])
-    d = Dataset(100, (90, 160), vary_phrases=vary)
-    d.load_data(str(tmp_path))
+    d = Dataset(str(tmp_path))
+    d.set_phrases('pick_up_the_red_cup', ["Grab the red cup", "Lift the red cup"], ["Take the red cup"])
+    d.load(100, (90, 160))
     return d
 
 
@@ -171,16 +170,41 @@ def test_batches_draw_from_the_description_and_train_phrases_never_eval(tmp_path
 
 
 def test_vary_phrases_off_keeps_the_stored_description(tmp_path):
-    d = with_phrases(tmp_path, vary=False)
-    assert set(d.sample_batch(64)[3]) == {TASK}
+    d = with_phrases(tmp_path)
+    assert set(d.sample_batch(64, vary_phrases=False)[3]) == {TASK}
 
 
 def test_dataset_lists_each_tasks_phrases_for_eval(tmp_path):
     d = with_phrases(tmp_path)
-    assert d.phrases == {TASK: {'train': [TASK, "Grab the red cup", "Lift the red cup"], 'eval': ["Take the red cup"]}}
+    assert d.phrases('pick_up_the_red_cup') == {'train': [TASK, "Grab the red cup", "Lift the red cup"],
+                                                'eval': ["Take the red cup"]}
 
 
 def test_a_task_without_phrases_trains_on_its_description(tmp_path):
     d = loaded(tmp_path, [MOVE] * 5)
     assert set(d.sample_batch(16)[3]) == {TASK}
-    assert d.phrases == {TASK: {'train': [TASK], 'eval': []}}
+    assert d.phrases('pick_up_the_red_cup') == {'train': [TASK], 'eval': []}
+
+
+def test_making_a_dataset_reads_nothing(tmp_path):
+    d = Dataset(str(tmp_path / 'not_there_yet'))
+    assert d.tasks() == [] and not d.loaded
+    with pytest.raises(RuntimeError, match='load'):
+        d.sample_batch(4)
+
+
+def test_joint_offset_is_per_batch_and_never_changes_the_data(tmp_path):
+    d = loaded(tmp_path, [MOVE] * 5)
+    before = d.joint_pos_memory.copy()
+    state, *_ = d.sample_batch(64)
+    assert (state['joint_pos'] == d.joint_pos_memory[state['row']]).all()   # off by default
+    state, *_ = d.sample_batch(64, joint_offset=3.0)
+    noise = state['joint_pos'] - d.joint_pos_memory[state['row']]
+    assert np.abs(noise).max() <= 3.0 and np.abs(noise).max() > 0
+    assert (d.joint_pos_memory == before).all()
+
+
+def test_load_again_replaces_what_was_loaded(tmp_path):
+    d = loaded(tmp_path, [MOVE] * 5)
+    d.load(100, (90, 160))
+    assert d.mem_ctr == 5

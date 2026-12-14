@@ -2,7 +2,7 @@
 
 The code that defines marty's demo data: the shard format, the loader, frame resizing, stats and sync. It's the marty counterpart of franka-kitchen-data. Projects consume the data; they don't own it.
 
-Recording lives in marty-v1's **station** (`./station.sh` there, http://localhost:8080): a web app on the machine collecting demos, driving marty over the network through `MartyEnv`, the same env a policy will run in. It writes shards with `marty_v1_data.dataset.DatasetShard` from this repo.
+Recording lives in marty-v1's **station** (`./station.sh` there, http://localhost:8080): a web app on the machine collecting demos, driving marty over the network through `MartyEnv`, the same env a policy will run in. It writes shards with the `DatasetShard` that `Dataset.new_shard` returns.
 
 ## Install
 
@@ -10,7 +10,27 @@ Recording lives in marty-v1's **station** (`./station.sh` there, http://localhos
 
 `scripts/sync_data.sh` makes `lab:/data/datasets/marty-v1/` match this machine: new shards go up, shards deleted here are deleted there after you confirm the list (`--yes` skips the question, `--status` only reports). It refuses to run if it finds no local shards, so a broken `dataset` link can never empty lab. Only `shard_*.npz` and `phrases.json` files are touched. `scripts/data_stats.py` counts them. `scripts/rename_task.py <task> "New phrase"` relabels a task's shards (merging if the phrase is an existing task); the station's DATASET panel does the same.
 
-Each task folder can hold a `phrases.json` (`{"train": [...], "eval": [...]}`): other ways to say the task. `Dataset.sample_batch` gives each sample a random training phrase (the stored description or one of `train`; `Dataset(..., vary_phrases=False)` turns this off). `eval` phrases never reach a batch; `Dataset.phrases` lists them for evaluating on unseen wording. The station's DATASET panel edits them; renaming a task carries them along.
+## Using it
+
+One object covers the whole dataset folder. Making one reads nothing:
+
+```python
+from marty_v1_data import Dataset
+
+ds = Dataset("dataset")
+ds.tasks()                                  # task folders that hold demos
+ds.summary()                                # demos, minutes, idle, fumbles, bytes and phrase counts per task
+ds.phrases(task) / ds.set_phrases(task, train, eval)
+ds.rename_task(task, "New phrase")          # relabels the demos; merges if the phrase is an existing task
+shard = ds.new_shard("Pick up the cup", max_size, control_hz=20, ...)   # a DatasetShard: store() steps, then save()
+
+ds.load(max_size, image_size=(180, 320), keep_idle=0.0)                 # read every demo into memory
+ds.sample_batch(batch, chunk_size, augment=False, joint_offset=0.0, vary_phrases=True)
+```
+
+`Dataset.task_slug(text)` gives the folder a task description records into, and `Dataset.decode_frames(shard)` decodes an opened shard's frames.
+
+Each task folder can hold a `phrases.json`: other ways to say the task. `phrases(task)` gives `{"train": [...], "eval": [...]}`, where `train` starts with the description stored in the task's demos. `sample_batch` gives each sample a random training phrase (`vary_phrases=False` turns this off). `eval` phrases never reach a batch; they're for evaluating on wording the policy never trained on. The stored description always trains, so `set_phrases` refuses to hold it out and doesn't need it listed. The station's DATASET panel edits phrases; renaming a task carries them along, minus the old description.
 
 ## Data
 
@@ -36,10 +56,11 @@ From the repo root, `dataset` is a symlink to `/data/datasets/marty-v1`. Each sh
 
 ### Reader
 
-`Dataset(max_size, image_size=(180, 320)).load_data("dataset")`, then `sample_batch(batch, chunk_size)`, returning franka-kitchen-data's tuple.
+`load(max_size, image_size=(180, 320))`, then `sample_batch(batch, chunk_size)`, returning franka-kitchen-data's tuple. Its options only randomize the batch; the loaded data never changes.
 
 - Frames are never cropped. Reductions are whole-number ratios of 360x640 only: (180, 320), (90, 160), (72, 128), (45, 80), (36, 64). `resize_vlm` is the one fractional path, for a pretrained model's input size.
-- `load_data(path, keep_idle=0.0)` keeps that fraction (0 to 1) of each shard's idle steps, picked at random but the same every load. The default drops them all, so training data has no stretches of standing still. Done steps are always kept.
+- `load(..., keep_idle=0.0)` keeps that fraction (0 to 1) of each shard's idle steps, picked at random but the same every load. The default drops them all, so training data has no stretches of standing still. Done steps are always kept.
 - Done, fumble and link-drop steps stay out of the action loss. Done steps still reach the done head.
-- `sample_batch(..., augment=True)` shifts each sampled frame up to 8 px (edge-padded) and scales its brightness, contrast and saturation by 0.8 to 1.2, every frame on its own. Hue is never changed, because tasks name colours. Off by default, so validation batches from the same Dataset stay clean; the loaded frames are never changed.
+- `sample_batch(..., augment=True)` shifts each sampled frame up to 8 px (edge-padded) and scales its brightness, contrast and saturation by 0.8 to 1.2, every frame on its own. Hue is never changed, because tasks name colours. Off by default, so validation batches from the same Dataset stay clean.
+- `sample_batch(..., joint_offset=x)` adds uniform noise of up to x (a number, or one per joint) to each sample's joint readings, standing in for calibration error.
 - vla2 currently assumes square 896 frames. It needs non-square image support before it can train on these shards.

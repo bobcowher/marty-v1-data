@@ -1,48 +1,69 @@
+"""Dataset.phrases / set_phrases: the ways to say a task, kept in dataset/<task>/phrases.json."""
 import json
 import os
 
 import pytest
 
-from marty_v1_data.phrases import merge_phrases, read_phrases, write_phrases
+from marty_v1_data import Dataset
+from tests.test_stats import MOVE, save
+
+TASK, FOLDER = "Pick up the stapler", 'pick_up_the_stapler'
 
 
-def test_a_task_without_a_phrase_file_has_no_extra_phrases(tmp_path):
-    assert read_phrases(str(tmp_path)) == {'train': [], 'eval': []}
+@pytest.fixture
+def d(tmp_path):
+    save(tmp_path, TASK, "2026_12_07_10_00_00", [MOVE] * 5)
+    return Dataset(str(tmp_path))
 
 
-def test_write_then_read_round_trips(tmp_path):
-    write_phrases(str(tmp_path), ["Grab the stapler", "Lift the stapler"], ["Pick the stapler up"])
-    assert read_phrases(str(tmp_path)) == {'train': ["Grab the stapler", "Lift the stapler"],
-                                            'eval': ["Pick the stapler up"]}
-    assert json.load(open(tmp_path / 'phrases.json')) == read_phrases(str(tmp_path))
+def test_a_task_without_a_phrase_file_trains_on_its_description(d):
+    assert d.phrases(FOLDER) == {'train': [TASK], 'eval': []}
 
 
-def test_write_drops_blanks_whitespace_and_repeats(tmp_path):
-    write_phrases(str(tmp_path), ["  Grab it ", "", "Grab it", "   "], [" Lift it", "Lift it"])
-    assert read_phrases(str(tmp_path)) == {'train': ["Grab it"], 'eval': ["Lift it"]}
+def test_set_then_read_round_trips_and_the_file_holds_only_the_extras(d, tmp_path):
+    d.set_phrases(FOLDER, ["Grab the stapler", "Lift the stapler"], ["Take the stapler"])
+    assert d.phrases(FOLDER) == {'train': [TASK, "Grab the stapler", "Lift the stapler"], 'eval': ["Take the stapler"]}
+    assert json.load(open(tmp_path / FOLDER / 'phrases.json')) == {'train': ["Grab the stapler", "Lift the stapler"],
+                                                                   'eval': ["Take the stapler"]}
 
 
-def test_a_phrase_in_both_lists_is_refused_and_nothing_written(tmp_path):
-    with pytest.raises(ValueError, match="Grab it"):
-        write_phrases(str(tmp_path), ["Grab it"], ["Grab it"])
-    assert not os.path.exists(tmp_path / 'phrases.json')
+def test_listing_the_description_is_harmless(d, tmp_path):
+    """What phrases() returns can go straight back into set_phrases."""
+    d.set_phrases(FOLDER, [TASK, "Grab the stapler"], [])
+    d.set_phrases(FOLDER, **dict(zip(('train', 'eval_'), d.phrases(FOLDER).values())))
+    assert d.phrases(FOLDER) == {'train': [TASK, "Grab the stapler"], 'eval': []}
+    assert json.load(open(tmp_path / FOLDER / 'phrases.json'))['train'] == ["Grab the stapler"]
 
 
-def test_clearing_the_phrases_keeps_an_empty_file(tmp_path):
+def test_set_drops_blanks_whitespace_and_repeats(d):
+    d.set_phrases(FOLDER, ["  Grab it ", "", "Grab it", "   "], [" Lift it", "Lift it"])
+    assert d.phrases(FOLDER) == {'train': [TASK, "Grab it"], 'eval': ["Lift it"]}
+
+
+@pytest.mark.parametrize('train, eval_', [(["Grab it"], ["Grab it"]), ([], [TASK])])
+def test_a_phrase_in_both_lists_is_refused_and_nothing_written(d, tmp_path, train, eval_):
+    """Including the description: it always trains, so it can't be held out."""
+    with pytest.raises(ValueError, match="in both"):
+        d.set_phrases(FOLDER, train, eval_)
+    assert not os.path.exists(tmp_path / FOLDER / 'phrases.json')
+
+
+def test_clearing_the_phrases_keeps_an_empty_file(d, tmp_path):
     # sync_data.sh only deletes on lab alongside shard deletions; an emptied file still syncs
-    write_phrases(str(tmp_path), ["Grab it"], [])
-    write_phrases(str(tmp_path), [], [])
-    assert json.load(open(tmp_path / 'phrases.json')) == {'train': [], 'eval': []}
-    assert read_phrases(str(tmp_path)) == {'train': [], 'eval': []}
+    d.set_phrases(FOLDER, ["Grab it"], [])
+    d.set_phrases(FOLDER, [], [])
+    assert json.load(open(tmp_path / FOLDER / 'phrases.json')) == {'train': [], 'eval': []}
+    assert d.phrases(FOLDER) == {'train': [TASK], 'eval': []}
 
 
-def test_write_leaves_no_temp_file(tmp_path):
-    write_phrases(str(tmp_path), ["Grab it"], [])
-    assert os.listdir(tmp_path) == ['phrases.json']
+def test_set_leaves_no_temp_file(d, tmp_path):
+    d.set_phrases(FOLDER, ["Grab it"], [])
+    assert sorted(os.listdir(tmp_path / FOLDER)) == ['phrases.json', 'shard_2026_12_07_10_00_00.npz']
 
 
-def test_merge_keeps_both_and_eval_wins_a_clash():
-    a = {'train': ["Grab the cube", "Lift the cube"], 'eval': ["Take the cube"]}
-    b = {'train': ["Take the cube", "Grab the cube", "Raise the cube"], 'eval': ["Hoist the cube"]}
-    assert merge_phrases(a, b) == {'train': ["Grab the cube", "Lift the cube", "Raise the cube"],
-                                   'eval': ["Take the cube", "Hoist the cube"]}
+@pytest.mark.parametrize('task', ['missing', '..', '', '../etc', 'a/b'])
+def test_anything_but_a_task_folder_is_refused(d, task):
+    with pytest.raises(ValueError):
+        d.phrases(task)
+    with pytest.raises(ValueError):
+        d.set_phrases(task, ["Grab it"], [])
