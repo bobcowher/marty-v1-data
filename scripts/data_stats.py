@@ -3,9 +3,9 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from marty_v1_data.stats import summarize
+from marty_v1_data import Dataset
 
-s = summarize(sys.argv[1] if len(sys.argv) > 1 else 'dataset')
+s = Dataset(sys.argv[1] if len(sys.argv) > 1 else 'dataset').summary()
 for t in s['tasks']:
     print(f"{t['task']:40s} {t['demos']:4d} demos ({t['today']} today) {t['seconds'] / 60:6.1f} min "
           f"{100 * t['idle_frac']:5.1f}% idle {t['fumbled']:3d} fumbled {t['bytes'] / 1e6:7.0f} MB   \"{t['description']}\"")

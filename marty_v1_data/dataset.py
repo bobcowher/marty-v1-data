@@ -1,14 +1,14 @@
-"""Marty demo shards: the writer (DatasetShard) and the reader (Dataset).
+"""Marty's demo data: Dataset, the whole dataset folder, and DatasetShard, one demo being written.
 
-One shard is one demo, an .npz under dataset/<task_slug>/. Frames are kept as the
-camera's own JPEG bytes (one byte array plus offsets): a decoded 640x360 frame is
-691 KB, its JPEG ~40 KB, and decoding gives exactly what MartyEnv returned, so nothing
-is lost and nothing is re-encoded.
+The folder is dataset/<task_slug>/, one shard_<time>.npz per demo plus an optional
+phrases.json. One shard is one demo. Frames are kept as the camera's own JPEG bytes (one
+byte array plus offsets): a decoded 640x360 frame is 691 KB, its JPEG ~40 KB, and
+decoding gives exactly what MartyEnv returned, so nothing is lost and nothing is re-encoded.
 
-Every control step is recorded; `idle` marks steps whose action was all zero. The
-reader keeps the keep_idle share of the idle steps (done ones always stay), 0 by default, so
-default training data has no stretches of standing still, as franka-kitchen-data's never
-did. Which idle steps survive is random but fixed per shard, so a run can be repeated.
+Every control step is recorded; `idle` marks steps whose action was all zero. load keeps
+the keep_idle share of the idle steps (done ones always stay), 0 by default, so default
+training data has no stretches of standing still, as franka-kitchen-data's never did.
+Which idle steps survive is random but fixed per shard, so a run can be repeated.
 
 Done, fumble (exclude_action) and link-drop (link_ok False) steps stay out of the
 action loss; done steps still reach the done head.
@@ -18,46 +18,34 @@ import io
 import json
 import os
 import re
+import threading
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date, datetime
 
 import numpy as np
 from PIL import Image
 
 from marty_v1_data import frames
-from marty_v1_data.phrases import read_phrases
 
 SCHEMA_VERSION = "marty-1"
 N_ACTIONS = 6
 N_JOINTS = 6
 WORKERS = 8
-
-
-def task_slug(text):
-    """Folder name for a free-text task: lower case, runs of non-alphanumerics -> '_'."""
-    return re.sub(r'[^a-z0-9]+', '_', text.lower()).strip('_')[:60].rstrip('_')
-
-
-def decode_frames(data):
-    """(N, 360, 640, 3) uint8 from an opened shard's JPEG bytes."""
-    jpeg, offsets = data['camera_jpeg'], data['camera_jpeg_offsets']
-    out = []
-    for i in range(len(offsets) - 1):
-        with Image.open(io.BytesIO(jpeg[offsets[i]:offsets[i + 1]].tobytes())) as img:
-            out.append(np.asarray(img.convert('RGB')))
-    return np.stack(out) if out else np.zeros((0, *frames.SOURCE_SIZE, 3), np.uint8)
+PHRASES_FILE = 'phrases.json'
+_STAMP = re.compile(r'shard_(\d{4})_(\d\d)_(\d\d)_(\d\d)_(\d\d)_(\d\d)\.npz$')
 
 
 class DatasetShard:
-    """One demo as it is recorded. Overrunning max_size raises: a shard is one episode."""
+    """One demo as it is recorded; Dataset.new_shard makes one. Overrunning max_size raises:
+    a shard is one episode."""
 
     def __init__(self, max_size, task_description, control_hz, gripper_present, calibration,
                  marty_commit, data_commit, root='dataset'):
         self.mem_size = max_size
         self.mem_ctr = 0
         self.task_description = task_description
-        self.task_name = task_slug(task_description)
+        self.task_name = Dataset.task_slug(task_description)
         self.meta = {'control_hz': float(control_hz), 'gripper_present': bool(gripper_present),
                      'calibration': json.dumps(calibration), 'marty_commit': marty_commit,
                      'data_commit': data_commit}
@@ -117,80 +105,267 @@ class DatasetShard:
 
 
 class Dataset:
-    """Every shard under a folder, frames reduced to image_size = (height, width), in memory.
+    """The dataset folder: its tasks, their phrases, its stats, new demos, and training batches.
 
-    sample_batch returns franka-kitchen-data's tuple, so vla2's training loop can read it
-    once its model takes non-square frames.
+    Making one is cheap (it only holds root). load reads every shard into memory, frames
+    reduced to image_size, and sample_batch then draws training batches from it, as
+    franka-kitchen-data's tuple so vla2's training loop can read them.
     """
 
-    def __init__(self, max_size, image_size, n_actions=N_ACTIONS, n_joints=N_JOINTS, joint_offset=0.0,
-                 vary_phrases=True):
-        """vary_phrases: each sample's task text is a random training phrase for its task
-        (the stored description or one from the task's phrases.json) instead of the description."""
+    def __init__(self, root='dataset'):
+        self.root = root
+        self.mem_ctr = 0
+        self.loaded = False
+        self._summary_cache = {}  # shard path -> (mtime, numbers); summary reads each shard once
+        self._summary_lock = threading.Lock()
+
+    @staticmethod
+    def task_slug(text):
+        """Folder name for a free-text task: lower case, runs of non-alphanumerics -> '_'."""
+        return re.sub(r'[^a-z0-9]+', '_', text.lower()).strip('_')[:60].rstrip('_')
+
+    @staticmethod
+    def decode_frames(shard):
+        """(N, 360, 640, 3) uint8 from an opened shard's JPEG bytes."""
+        jpeg, offsets = shard['camera_jpeg'], shard['camera_jpeg_offsets']
+        out = []
+        for i in range(len(offsets) - 1):
+            with Image.open(io.BytesIO(jpeg[offsets[i]:offsets[i + 1]].tobytes())) as img:
+                out.append(np.asarray(img.convert('RGB')))
+        return np.stack(out) if out else np.zeros((0, *frames.SOURCE_SIZE, 3), np.uint8)
+
+    @staticmethod
+    def _clean(phrases):
+        """Stripped, without blanks or repeats, in order."""
+        out = []
+        for p in phrases:
+            p = p.strip()
+            if p and p not in out:
+                out.append(p)
+        return out
+
+    def _task_dir(self, task):
+        """The folder of an existing task; ValueError for anything that isn't one."""
+        path = os.path.join(self.root, task or '')
+        if not task or task in ('.', '..') or os.sep in task or (os.altsep and os.altsep in task) \
+                or not os.path.isdir(path):
+            raise ValueError(f"no task {task!r} in {self.root}")
+        return path
+
+    def tasks(self):
+        """Task folder names that hold at least one demo, sorted."""
+        if not os.path.isdir(self.root):
+            return []
+        return [t for t in sorted(os.listdir(self.root)) if glob.glob(os.path.join(self.root, t, 'shard_*.npz'))]
+
+    def new_shard(self, task_description, max_size, control_hz, gripper_present, calibration,
+                  marty_commit, data_commit):
+        """A DatasetShard that saves into this dataset."""
+        return DatasetShard(max_size, task_description, control_hz, gripper_present, calibration,
+                            marty_commit, data_commit, root=self.root)
+
+    def phrases(self, task):
+        """{'train': [...], 'eval': [...]}: the ways to say a task. train starts with the description
+        stored in the task's demos and goes on with phrases.json's; eval is held out from training,
+        for testing a policy on wording it never trained on."""
+        task_dir = self._task_dir(task)
+        try:
+            with open(os.path.join(task_dir, PHRASES_FILE)) as fh:
+                extra = json.load(fh)
+        except FileNotFoundError:
+            extra = {}
+        shards = sorted(glob.glob(os.path.join(task_dir, 'shard_*.npz')))
+        stored = []
+        if shards:
+            with np.load(shards[-1]) as z:
+                stored = [str(z['task_description'])]
+        return {'train': self._clean(stored + extra.get('train', [])), 'eval': self._clean(extra.get('eval', []))}
+
+    def set_phrases(self, task, train, eval_):
+        """Replace a task's phrases. The stored description always trains, so it can't be held
+        out and needn't be listed. ValueError if a phrase is in both lists. Emptied lists still
+        write a file: sync_data.sh only deletes on lab alongside deleted shards."""
+        task_dir = self._task_dir(task)
+        stored = self.phrases(task)['train'][:1]
+        train, eval_ = self._clean(train), self._clean(eval_)
+        both = [p for p in train + stored if p in eval_]
+        if both:
+            raise ValueError(f"in both TRAIN and EVAL: {', '.join(both)}")
+        path = os.path.join(task_dir, PHRASES_FILE)
+        with open(f"{path}.tmp", 'w') as fh:
+            json.dump({'train': [p for p in train if p not in stored], 'eval': eval_}, fh, indent=2)
+            fh.write('\n')
+        os.replace(f"{path}.tmp", path)
+
+    def rename_task(self, old_task, new_description):
+        """Relabel every demo of task folder old_task as new_description and move them to its folder.
+        Returns {task, moved, merged}.
+
+        Each shard is rewritten to a temp file in the destination and renamed into place before
+        the original is removed, so an interrupted rename leaves every demo readable, relabelled
+        or not. Shard filenames (their timestamps) are kept. Renaming onto a task that already
+        exists merges the two, phrases.json included: a phrase held out in either stays held out."""
+        new_description = new_description.strip()
+        src = self._task_dir(old_task)
+        new_task = self.task_slug(new_description)
+        if not new_task:
+            raise ValueError(f"{new_description!r} has no letters or digits to name a task by")
+
+        names = sorted(os.path.basename(p) for p in glob.glob(os.path.join(src, 'shard_*.npz')))
+        dst = os.path.join(self.root, new_task)
+        moving = new_task != old_task
+        merged = moving and bool(glob.glob(os.path.join(dst, 'shard_*.npz')))
+        if moving:
+            clashes = [n for n in names if os.path.exists(os.path.join(dst, n))]
+            if clashes:
+                raise FileExistsError(f"{new_task} already has {', '.join(clashes)}; nothing was changed")
+        # Both tasks' extra phrases, read before anything changes and written after the shards move.
+        # The old stored descriptions aren't carried over: a rename that fixes a typo shouldn't keep
+        # training on it.
+        src_phrases = os.path.join(src, PHRASES_FILE)
+        carry_phrases = moving and os.path.exists(src_phrases)
+        train, eval_ = [], []
+        if carry_phrases:
+            a = self.phrases(new_task) if merged else {'train': [], 'eval': []}
+            b = self.phrases(old_task)
+            stored = a['train'][:1] + (b['train'][:1] if names else [])
+            eval_ = self._clean(a['eval'] + b['eval'])
+            if new_description in eval_:
+                raise ValueError(f"{new_description!r} is held out as an eval phrase; nothing was changed")
+            train = [p for p in self._clean(a['train'] + b['train']) if p not in eval_ and p not in stored]
+        if moving:
+            os.makedirs(dst, exist_ok=True)
+
+        for name in names:
+            with np.load(os.path.join(src, name)) as z:
+                arrays = {k: z[k] for k in z.files}
+            arrays['task_name'] = np.array(new_task)
+            arrays['task_description'] = np.array(new_description)
+            target = os.path.join(dst, name)
+            with open(f"{target}.tmp", 'wb') as fh:
+                np.savez(fh, **arrays)
+            os.replace(f"{target}.tmp", target)
+            if moving:
+                os.remove(os.path.join(src, name))
+
+        if carry_phrases:
+            self.set_phrases(new_task, train, eval_)
+            os.remove(src_phrases)
+        if moving and not os.listdir(src):
+            os.rmdir(src)
+        return {'task': new_task, 'moved': len(names), 'merged': merged}
+
+    def summary(self, today=None):
+        """{'total': {demos, today, seconds, bytes}, 'tasks': [per task, sorted by name]}. Each task:
+        task (folder name), description, demos, today, seconds, mean_seconds, idle_frac,
+        fumbled (demos with a fumble mark), last ('YYYY-MM-DD HH:MM:SS'), bytes (on disk),
+        phrases ({'train': n, 'eval': n}, as phrases() lists them).
+
+        Reads only the small per-step arrays of each shard (never the frames) and remembers each
+        shard's numbers by path and mtime, so calling it after every kept demo stays cheap."""
+        today = today or date.today()
+        tasks = []
+        for task in self.tasks():
+            paths = sorted(glob.glob(os.path.join(self.root, task, 'shard_*.npz')))
+            shards = []  # (description, steps, seconds, idle steps, fumbled, recorded at) per demo
+            for path in paths:
+                mtime = os.path.getmtime(path)
+                with self._summary_lock:
+                    hit = self._summary_cache.get(path)
+                if hit and hit[0] == mtime:
+                    shards.append(hit[1])
+                    continue
+                with np.load(path) as z:
+                    steps = len(z['action'])
+                    fumble = z['exclude_action'] & z['link_ok']  # excluded with the link up = a fumble mark
+                    numbers = (str(z['task_description']), steps, steps / float(z['control_hz']),
+                               int(z['idle'].sum()), bool(fumble.any()))
+                m = _STAMP.search(os.path.basename(path))
+                numbers += (datetime(*map(int, m.groups())) if m else datetime.fromtimestamp(mtime),)
+                with self._summary_lock:
+                    self._summary_cache[path] = (mtime, numbers)
+                shards.append(numbers)
+            steps = sum(s[1] for s in shards)
+            seconds = sum(s[2] for s in shards)
+            tasks.append({'task': task, 'description': shards[-1][0], 'demos': len(shards),
+                          'today': sum(s[5].date() == today for s in shards),
+                          'seconds': seconds, 'mean_seconds': seconds / len(shards),
+                          'idle_frac': sum(s[3] for s in shards) / steps if steps else 0.0,
+                          'fumbled': sum(s[4] for s in shards),
+                          'last': max(s[5] for s in shards).strftime('%Y-%m-%d %H:%M:%S'),
+                          'bytes': sum(os.path.getsize(p) for p in paths),
+                          'phrases': {k: len(v) for k, v in self.phrases(task).items()}})
+        total = {'demos': sum(t['demos'] for t in tasks), 'today': sum(t['today'] for t in tasks),
+                 'seconds': sum(t['seconds'] for t in tasks), 'bytes': sum(t['bytes'] for t in tasks)}
+        return {'total': total, 'tasks': tasks}
+
+    def load(self, max_size, image_size, keep_idle=0.0):
+        """Read every demo into memory for training, frames reduced to image_size = (height, width),
+        keeping keep_idle (0 to 1) of each shard's idle steps. Replaces anything loaded before."""
+        if not 0.0 <= keep_idle <= 1.0:
+            raise ValueError(f"keep_idle must be between 0 and 1, got {keep_idle}")
         self.mem_size = max_size
-        self.vary_phrases = vary_phrases
-        self.phrases = {}  # description -> {'train': [description, ...], 'eval': [...]}
         self.mem_ctr = 0
         self.image_size = tuple(image_size)
-        self.joint_offset = joint_offset
         self.camera_scene_memory = np.zeros((max_size, *self.image_size, 3), np.uint8)
-        self.joint_pos_memory = np.zeros((max_size, n_joints), np.float32)
-        self.action_memory = np.zeros((max_size, n_actions))
+        self.joint_pos_memory = np.zeros((max_size, N_JOINTS), np.float32)
+        self.action_memory = np.zeros((max_size, N_ACTIONS))
         self.terminal_memory = np.zeros(max_size, bool)
         self.task_description_memory = np.zeros(max_size, dtype=object)
         self.episode_end_memory = np.zeros(max_size, np.int64)
         self.action_ok_memory = np.ones(max_size, bool)
+        self.train_phrases = {}  # description -> phrases(task)['train'], for sample_batch
 
-    def load_data(self, path, keep_idle=0.0):
-        """Load every shard under path, keeping keep_idle (0 to 1) of each shard's idle steps."""
-        if not 0.0 <= keep_idle <= 1.0:
-            raise ValueError(f"keep_idle must be between 0 and 1, got {keep_idle}")
-        files = sorted(glob.glob(os.path.join(path, '**', '*.npz'), recursive=True))
+        def read(filename):  # one shard, run on the thread pool
+            with np.load(filename) as z:
+                if 'schema_version' not in z.files or str(z['schema_version']) != SCHEMA_VERSION:
+                    raise ValueError(f"{filename} is not a {SCHEMA_VERSION} shard")
+                raw = {k: z[k] for k in z.files}
+            # Every non-idle step plus round(keep_idle * idle count) idle ones. The generator is seeded
+            # by the shard's file name, so the same idle steps are picked on every load.
+            idle = raw['idle'] & ~raw['done']
+            idle_steps = np.flatnonzero(idle)
+            rng = np.random.default_rng(zlib.crc32(os.path.basename(filename).encode()))
+            keep = ~idle
+            keep[rng.choice(idle_steps, int(round(keep_idle * len(idle_steps))), replace=False)] = True
+            if np.isnan(raw['joint_pos'][keep]).any():
+                raise ValueError(f"{filename} has NaN joint readings")
+            camera = frames.resize(self.decode_frames(raw)[keep], self.image_size)
+            data = {k: raw[k][keep] for k in ('joint_pos', 'action', 'done', 'exclude_action', 'link_ok')}
+            data['task_description'] = str(raw['task_description'])
+            return filename, camera, data
+
+        files = sorted(glob.glob(os.path.join(self.root, '**', '*.npz'), recursive=True))
         with ThreadPoolExecutor(WORKERS) as pool:
-            for filename, camera, data in pool.map(lambda f: self._read(f, keep_idle), files):
+            for filename, camera, data in pool.map(read, files):
                 end = self.mem_ctr + len(camera)
                 if end > self.mem_size:
-                    raise ValueError(f"{path} holds more than max_size={self.mem_size} steps; raise it")
+                    raise ValueError(f"{self.root} holds more than max_size={self.mem_size} steps; raise it")
                 i = slice(self.mem_ctr, end)
+                description = data['task_description']
                 self.camera_scene_memory[i] = camera
                 self.joint_pos_memory[i] = data['joint_pos']
                 self.action_memory[i] = data['action']
                 self.terminal_memory[i] = data['done']
-                self.task_description_memory[i] = data['task_description']
-                self._add_phrases(data['task_description'], os.path.dirname(filename))
+                self.task_description_memory[i] = description
+                if description not in self.train_phrases:
+                    task = os.path.basename(os.path.dirname(filename))
+                    extra = self.phrases(task)['train']
+                    self.train_phrases[description] = [description] + [p for p in extra if p != description]
                 self.episode_end_memory[i] = end
                 self.action_ok_memory[i] = ~(data['done'] | data['exclude_action'] | ~data['link_ok'])
                 self.mem_ctr = end
-        print(f"Loaded {len(files)} shards from {path}, {self.mem_ctr} steps in all")
+        self.loaded = True
+        print(f"Loaded {len(files)} shards from {self.root}, {self.mem_ctr} steps in all")
 
-    def _add_phrases(self, description, task_dir):
-        if description not in self.phrases:
-            extra = read_phrases(task_dir)
-            self.phrases[description] = {'train': [description] + [p for p in extra['train'] if p != description],
-                                         'eval': extra['eval']}
-
-    def _read(self, filename, keep_idle):
-        with np.load(filename) as z:
-            if 'schema_version' not in z.files or str(z['schema_version']) != SCHEMA_VERSION:
-                raise ValueError(f"{filename} is not a {SCHEMA_VERSION} shard")
-            raw = {k: z[k] for k in z.files}
-        # Every non-idle step plus round(keep_idle * idle count) idle ones. The generator is seeded
-        # by the shard's file name, so the same idle steps are picked on every load.
-        idle = raw['idle'] & ~raw['done']
-        idle_steps = np.flatnonzero(idle)
-        rng = np.random.default_rng(zlib.crc32(os.path.basename(filename).encode()))
-        keep = ~idle
-        keep[rng.choice(idle_steps, int(round(keep_idle * len(idle_steps))), replace=False)] = True
-        if np.isnan(raw['joint_pos'][keep]).any():
-            raise ValueError(f"{filename} has NaN joint readings")
-        camera = frames.resize(decode_frames(raw)[keep], self.image_size)
-        data = {k: raw[k][keep] for k in ('joint_pos', 'action', 'done', 'exclude_action', 'link_ok')}
-        data['task_description'] = str(raw['task_description'])
-        return filename, camera, data
-
-    def sample_batch(self, batch_size, chunk_size=1, augment=False):
+    def sample_batch(self, batch_size, chunk_size=1, augment=False, joint_offset=0.0, vary_phrases=True):
         """As franka-kitchen-data: (state, actions (B, chunk, 6), action_mask, task descriptions).
-        augment: shift and colour-jitter each frame, for training batches; the buffer is never changed."""
+        The loaded data is never changed; each option randomizes only the batch:
+          augment:      shift and colour-jitter each frame.
+          joint_offset: add uniform noise of up to this much (a number, or one per joint) to the joint readings.
+          vary_phrases: each sample's task text is a random training phrase for its task."""
+        if not self.loaded:
+            raise RuntimeError("nothing loaded: call load() first")
         usable = self.action_ok_memory[:self.mem_ctr] | self.terminal_memory[:self.mem_ctr]
         batch = np.random.choice(np.flatnonzero(usable), batch_size)
         episode_end = self.episode_end_memory[batch][:, None]
@@ -219,10 +394,9 @@ class Dataset:
             x = (x - gray) * saturation + gray
             images = np.clip(np.rint(x), 0, 255).astype(np.uint8)
         state = {'camera_scene': images,
-                 'joint_pos': (joints + np.random.uniform(-self.joint_offset, self.joint_offset,
-                                                          joints.shape)).astype(np.float32),
+                 'joint_pos': (joints + np.random.uniform(-joint_offset, joint_offset, joints.shape)).astype(np.float32),
                  'row': batch}
         tasks = list(self.task_description_memory[batch])
-        if self.vary_phrases:
-            tasks = [str(np.random.choice(self.phrases[t]['train'])) for t in tasks]
+        if vary_phrases:
+            tasks = [str(np.random.choice(self.train_phrases[t])) for t in tasks]
         return state, self.action_memory[steps], action_mask, tasks
