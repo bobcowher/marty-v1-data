@@ -188,8 +188,9 @@ class Dataset:
         data['task_description'] = str(raw['task_description'])
         return filename, camera, data
 
-    def sample_batch(self, batch_size, chunk_size=1):
-        """As franka-kitchen-data: (state, actions (B, chunk, 6), action_mask, task descriptions)."""
+    def sample_batch(self, batch_size, chunk_size=1, augment=False):
+        """As franka-kitchen-data: (state, actions (B, chunk, 6), action_mask, task descriptions).
+        augment: shift and colour-jitter each frame, for training batches; the buffer is never changed."""
         usable = self.action_ok_memory[:self.mem_ctr] | self.terminal_memory[:self.mem_ctr]
         batch = np.random.choice(np.flatnonzero(usable), batch_size)
         episode_end = self.episode_end_memory[batch][:, None]
@@ -198,7 +199,26 @@ class Dataset:
         steps = np.minimum(steps, episode_end - 1)
         action_mask &= self.action_ok_memory[steps]
         joints = self.joint_pos_memory[batch]
-        state = {'camera_scene': self.camera_scene_memory[batch],
+        images = self.camera_scene_memory[batch]
+        if augment:
+            # The real-robot stand-in for the sim's CameraJitter: a real frame can't be re-rendered
+            # from another camera pose, so each one is shifted up to 8 px each way (edge-padded, as
+            # in DrQ and Diffusion Policy) and its brightness, contrast and saturation scaled by
+            # 0.8 to 1.2. Hue is left alone: tasks name colours ("the purple cube"), and a hue shift
+            # would teach the model that the words don't matter.
+            b, h, w, _ = images.shape
+            padded = np.pad(images, ((0, 0), (8, 8), (8, 8), (0, 0)), mode='edge')
+            dy, dx = np.random.randint(0, 17, (2, b))
+            x = np.stack([padded[i, dy[i]:dy[i] + h, dx[i]:dx[i] + w] for i in range(b)]).astype(np.float32)
+            gray_weights = np.array([0.299, 0.587, 0.114], np.float32)
+            brightness, contrast, saturation = np.random.uniform(0.8, 1.2, (3, b, 1, 1, 1)).astype(np.float32)
+            x = x * brightness
+            mean = (x @ gray_weights).mean(axis=(1, 2))[:, None, None, None]
+            x = (x - mean) * contrast + mean
+            gray = (x @ gray_weights)[..., None]
+            x = (x - gray) * saturation + gray
+            images = np.clip(np.rint(x), 0, 255).astype(np.uint8)
+        state = {'camera_scene': images,
                  'joint_pos': (joints + np.random.uniform(-self.joint_offset, self.joint_offset,
                                                           joints.shape)).astype(np.float32),
                  'row': batch}

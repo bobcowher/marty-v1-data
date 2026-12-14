@@ -41,4 +41,5 @@ From the repo root, `dataset` is a symlink to `/data/datasets/marty-v1`. Each sh
 - Frames are never cropped. Reductions are whole-number ratios of 360x640 only: (180, 320), (90, 160), (72, 128), (45, 80), (36, 64). `resize_vlm` is the one fractional path, for a pretrained model's input size.
 - `load_data(path, keep_idle=0.0)` keeps that fraction (0 to 1) of each shard's idle steps, picked at random but the same every load. The default drops them all, so training data has no stretches of standing still. Done steps are always kept.
 - Done, fumble and link-drop steps stay out of the action loss. Done steps still reach the done head.
+- `sample_batch(..., augment=True)` shifts each sampled frame up to 8 px (edge-padded) and scales its brightness, contrast and saturation by 0.8 to 1.2, every frame on its own. Hue is never changed, because tasks name colours. Off by default, so validation batches from the same Dataset stay clean; the loaded frames are never changed.
 - vla2 currently assumes square 896 frames. It needs non-square image support before it can train on these shards.
