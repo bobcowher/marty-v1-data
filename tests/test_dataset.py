@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from marty_v1_data.dataset import SCHEMA_VERSION, Dataset, DatasetShard, decode_frames, keep_mask, task_slug
+from marty_v1_data.dataset import SCHEMA_VERSION, Dataset, DatasetShard, decode_frames, task_slug
 
 TASK = "Pick up the RED cup!"
 
@@ -107,13 +107,18 @@ def test_keep_idle_out_of_range(tmp_path):
         loaded(tmp_path, [MOVE], keep_idle=1.5)
 
 
-def test_keep_mask_is_repeatable_and_exact():
-    idle = np.array([False] * 10 + [True] * 100)
-    a = keep_mask(idle, 0.25, 'shard_x.npz')
-    assert a.sum() == 10 + 25 and a[:10].all()
-    assert (a == keep_mask(idle, 0.25, 'shard_x.npz')).all()
-    assert keep_mask(idle, 0.0, 'shard_x.npz').sum() == 10
-    assert keep_mask(idle, 1.0, 'shard_x.npz').all()
+def test_reader_keeps_the_same_idle_steps_every_load(tmp_path):
+    s = shard(tmp_path)
+    fill(s, [MOVE] * 10 + [IDLE] * 40)
+    s.save()
+    picks = []
+    for _ in range(2):
+        d = Dataset(100, (90, 160))
+        d.load_data(str(tmp_path), keep_idle=0.25)
+        picks.append(d.joint_pos_memory[:d.mem_ctr, 0])  # joint 0 is the step number in fill()
+    assert len(picks[0]) == 10 + 10
+    assert (picks[0][:10] == np.arange(10)).all()
+    assert (picks[0] == picks[1]).all()
 
 
 def test_reader_reduces_frames(tmp_path):

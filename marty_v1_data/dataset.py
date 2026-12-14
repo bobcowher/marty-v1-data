@@ -39,17 +39,6 @@ def task_slug(text):
     return re.sub(r'[^a-z0-9]+', '_', text.lower()).strip('_')[:60].rstrip('_')
 
 
-def keep_mask(idle, fraction, seed_text):
-    """Steps to load: every non-idle step plus round(fraction * idle count) idle ones, picked at
-    random from a generator seeded by seed_text (the shard's file name), so the pick never changes."""
-    idle_steps = np.flatnonzero(idle)
-    n = int(round(fraction * len(idle_steps)))
-    rng = np.random.default_rng(zlib.crc32(seed_text.encode()))
-    keep = ~idle
-    keep[rng.choice(idle_steps, n, replace=False)] = True
-    return keep
-
-
 def decode_frames(data):
     """(N, 360, 640, 3) uint8 from an opened shard's JPEG bytes."""
     jpeg, offsets = data['camera_jpeg'], data['camera_jpeg_offsets']
@@ -185,7 +174,13 @@ class Dataset:
             if 'schema_version' not in z.files or str(z['schema_version']) != SCHEMA_VERSION:
                 raise ValueError(f"{filename} is not a {SCHEMA_VERSION} shard")
             raw = {k: z[k] for k in z.files}
-        keep = keep_mask(raw['idle'] & ~raw['done'], keep_idle, os.path.basename(filename))
+        # Every non-idle step plus round(keep_idle * idle count) idle ones. The generator is seeded
+        # by the shard's file name, so the same idle steps are picked on every load.
+        idle = raw['idle'] & ~raw['done']
+        idle_steps = np.flatnonzero(idle)
+        rng = np.random.default_rng(zlib.crc32(os.path.basename(filename).encode()))
+        keep = ~idle
+        keep[rng.choice(idle_steps, int(round(keep_idle * len(idle_steps))), replace=False)] = True
         if np.isnan(raw['joint_pos'][keep]).any():
             raise ValueError(f"{filename} has NaN joint readings")
         camera = frames.resize(decode_frames(raw)[keep], self.image_size)
