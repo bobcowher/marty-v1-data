@@ -8,7 +8,7 @@ Recording lives in marty-v1's **station** (`./station.sh` there, http://localhos
 
     pip install -e ~/pythonprojects/marty-v1-data      # or: pip install git+https://github.com/bobcowher/marty-v1-data@<hash>
 
-`scripts/sync_data.sh` makes `lab:/data/datasets/marty-v1/` match this machine: new shards go up, shards deleted here are deleted there after you confirm the list (`--yes` skips the question, `--status` only reports). It refuses to run if it finds no local shards, so a broken `dataset` link can never empty lab. Only `shard_*.npz` and `phrases.json` files are touched. `scripts/data_stats.py` counts them. `scripts/rename_task.py <task> "New phrase"` relabels a task's shards (merging if the phrase is an existing task); the station's DATASET panel does the same.
+`scripts/sync_data.sh` syncs this machine and `lab:/data/datasets/marty-v1/` both ways: shards only here go up, shards only on lab (recorded at lab's station) come down, and the newer `phrases.json` wins (`--status` only reports). It never deletes, so a shard deleted or renamed on one machine comes back from the other; it warns when a shard name sits in two task folders. It refuses to run if it finds no local shards, so a broken `dataset` link can't fill the wrong disk. Only `shard_*.npz` and `phrases.json` files are touched. `scripts/data_stats.py` counts them. `scripts/rename_task.py <task> "New phrase"` relabels a task's shards (merging if the phrase is an existing task); the station's DATASET panel does the same.
 
 ## Using it
 

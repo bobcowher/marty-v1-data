@@ -49,7 +49,7 @@ def test_a_phrase_in_both_lists_is_refused_and_nothing_written(d, tmp_path, trai
 
 
 def test_clearing_the_phrases_keeps_an_empty_file(d, tmp_path):
-    # sync_data.sh only deletes on lab alongside shard deletions; an emptied file still syncs
+    # sync_data.sh never deletes: an emptied phrases list must still be a file to sync
     d.set_phrases(FOLDER, ["Grab it"], [])
     d.set_phrases(FOLDER, [], [])
     assert json.load(open(tmp_path / FOLDER / 'phrases.json')) == {'train': [], 'eval': []}
