@@ -33,6 +33,11 @@ N_ACTIONS = 6
 N_JOINTS = 6
 WORKERS = 8
 PHRASES_FILE = 'phrases.json'
+# For sample_batch(mirror=True). Base and spinner turn left or right; the other joints are the same in a mirror.
+MIRRORED_JOINTS = [0, 4]
+# How far right to slide a flipped frame, as a share of its width: twice the gripper's distance from the
+# frame's centre. Measured 12 to 15 px of 320 on each day of 2026-12-11 to 17; measure again if the camera moves.
+MIRROR_SLIDE = 14 / 320
 _STAMP = re.compile(r'shard_(\d{4})_(\d\d)_(\d\d)_(\d\d)_(\d\d)_(\d\d)\.npz$')
 
 
@@ -358,12 +363,14 @@ class Dataset:
         self.loaded = True
         print(f"Loaded {len(files)} shards from {self.root}, {self.mem_ctr} steps in all")
 
-    def sample_batch(self, batch_size, chunk_size=1, augment=False, joint_offset=0.0, vary_phrases=True):
+    def sample_batch(self, batch_size, chunk_size=1, augment=False, joint_offset=0.0, vary_phrases=True, mirror=False):
         """As franka-kitchen-data: (state, actions (B, chunk, 6), action_mask, task descriptions).
         The loaded data is never changed; each option randomizes only the batch:
           augment:      shift and colour-jitter each frame.
           joint_offset: add uniform noise of up to this much (a number, or one per joint) to the joint readings.
-          vary_phrases: each sample's task text is a random training phrase for its task."""
+          vary_phrases: each sample's task text is a random training phrase for its task.
+          mirror:       swap left and right in half the samples: the frame, and the base and spinner in
+                        the joints and actions. Never in a sample whose task text says left or right."""
         if not self.loaded:
             raise RuntimeError("nothing loaded: call load() first")
         usable = self.action_ok_memory[:self.mem_ctr] | self.terminal_memory[:self.mem_ctr]
@@ -375,6 +382,22 @@ class Dataset:
         action_mask &= self.action_ok_memory[steps]
         joints = self.joint_pos_memory[batch]
         images = self.camera_scene_memory[batch]
+        actions = self.action_memory[steps]
+        tasks = list(self.task_description_memory[batch])
+        if vary_phrases:
+            tasks = [str(np.random.choice(self.train_phrases[t])) for t in tasks]
+        if mirror:
+            sided = np.array([re.search(r'\b(left|right)\b', t, re.IGNORECASE) is not None for t in tasks])
+            flip = (np.random.random(batch_size) < 0.5) & ~sided
+            # The gripper sits right of the frame's centre, so a plain flip would leave it left of centre:
+            # slide the flipped frame back until the gripper is where the live camera shows it.
+            width = images.shape[2]
+            slide = round(width * MIRROR_SLIDE)
+            padded = np.pad(images[flip][:, :, ::-1], ((0, 0), (0, 0), (slide, 0), (0, 0)), mode='edge')
+            images[flip] = padded[:, :, :width]
+            # Both joints are 0 straight ahead, so the other side is the same angle (and speed) negated.
+            joints[np.ix_(flip, MIRRORED_JOINTS)] *= -1
+            actions[np.ix_(flip, np.arange(chunk_size), MIRRORED_JOINTS)] *= -1
         if augment:
             # The real-robot stand-in for the sim's CameraJitter: a real frame can't be re-rendered
             # from another camera pose, so each one is shifted up to 8 px each way (edge-padded, as
@@ -396,7 +419,4 @@ class Dataset:
         state = {'camera_scene': images,
                  'joint_pos': (joints + np.random.uniform(-joint_offset, joint_offset, joints.shape)).astype(np.float32),
                  'row': batch}
-        tasks = list(self.task_description_memory[batch])
-        if vary_phrases:
-            tasks = [str(np.random.choice(self.train_phrases[t])) for t in tasks]
-        return state, self.action_memory[steps], action_mask, tasks
+        return state, actions, action_mask, tasks

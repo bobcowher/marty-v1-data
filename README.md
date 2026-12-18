@@ -25,7 +25,7 @@ ds.rename_task(task, "New phrase")          # relabels the demos; merges if the 
 shard = ds.new_shard("Pick up the cup", max_size, control_hz=20, ...)   # a DatasetShard: store() steps, then save()
 
 ds.load(max_size, image_size=(180, 320), keep_idle=0.0)                 # read every demo into memory
-ds.sample_batch(batch, chunk_size, augment=False, joint_offset=0.0, vary_phrases=True)
+ds.sample_batch(batch, chunk_size, augment=False, joint_offset=0.0, vary_phrases=True, mirror=False)
 ```
 
 `Dataset.task_slug(text)` gives the folder a task description records into, and `Dataset.decode_frames(shard)` decodes an opened shard's frames.
@@ -62,5 +62,6 @@ From the repo root, `dataset` is a symlink to `/data/datasets/marty-v1`. Each sh
 - `load(..., keep_idle=0.0)` keeps that fraction (0 to 1) of each shard's idle steps, picked at random but the same every load. The default drops them all, so training data has no stretches of standing still. Done steps are always kept.
 - Done, fumble and link-drop steps stay out of the action loss. Done steps still reach the done head.
 - `sample_batch(..., augment=True)` shifts each sampled frame up to 8 px (edge-padded) and scales its brightness, contrast and saturation by 0.8 to 1.2, every frame on its own. Hue is never changed, because tasks name colours. Off by default, so validation batches from the same Dataset stay clean.
+- `sample_batch(..., mirror=True)` swaps left and right in half the samples: it flips the frame, slides it so the gripper (a little right of centre) stays where the live camera shows it, and negates the base and spinner in both joints and actions. Samples whose task text says left or right are never mirrored. Off by default.
 - `sample_batch(..., joint_offset=x)` adds uniform noise of up to x (a number, or one per joint) to each sample's joint readings, standing in for calibration error.
 - vla2 currently assumes square 896 frames. It needs non-square image support before it can train on these shards.
