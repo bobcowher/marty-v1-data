@@ -363,18 +363,28 @@ class Dataset:
         self.loaded = True
         print(f"Loaded {len(files)} shards from {self.root}, {self.mem_ctr} steps in all")
 
-    def sample_batch(self, batch_size, chunk_size=1, augment=False, joint_offset=0.0, vary_phrases=True, mirror=False):
+    def sample_batch(self, batch_size, chunk_size=1, augment=False, joint_offset=0.0, vary_phrases=True, mirror=False,
+                     group_by_task=False, task_power=1.0):
         """As franka-kitchen-data: (state, actions (B, chunk, 6), action_mask, task descriptions).
         The loaded data is never changed; each option randomizes only the batch:
           augment:      shift and colour-jitter each frame.
           joint_offset: add uniform noise of up to this much (a number, or one per joint) to the joint readings.
           vary_phrases: each sample's task text is a random training phrase for its task.
           mirror:       swap left and right in half the samples: the frame, and the base and spinner in
-                        the joints and actions. Never in a sample whose task text says left or right."""
+                        the joints and actions. Never in a sample whose task text says left or right.
+          group_by_task: draw the whole batch from one task, picked with probability proportional to its
+                        usable steps to the power task_power. At 1 every step is drawn as often as without
+                        grouping; at 0 every task is picked equally often."""
         if not self.loaded:
             raise RuntimeError("nothing loaded: call load() first")
         usable = self.action_ok_memory[:self.mem_ctr] | self.terminal_memory[:self.mem_ctr]
-        batch = np.random.choice(np.flatnonzero(usable), batch_size)
+        rows = np.flatnonzero(usable)
+        if group_by_task:
+            names, task_of_row, steps_per_task = np.unique(self.task_description_memory[rows], return_inverse=True,
+                                                           return_counts=True)
+            weights = steps_per_task.astype(np.float64) ** task_power
+            rows = rows[task_of_row == np.random.choice(len(names), p=weights / weights.sum())]
+        batch = np.random.choice(rows, batch_size)
         episode_end = self.episode_end_memory[batch][:, None]
         steps = batch[:, None] + np.arange(chunk_size)
         action_mask = steps < episode_end
