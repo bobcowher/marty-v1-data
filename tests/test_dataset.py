@@ -84,7 +84,7 @@ def loaded(tmp_path, actions, keep_idle=0.0, **kw):
     fill(s, actions, **kw)
     s.save()
     d = Dataset(str(tmp_path))
-    d.load(100, (90, 160), keep_idle=keep_idle)
+    d.load((90, 160), keep_idle=keep_idle)
     return d
 
 
@@ -114,7 +114,7 @@ def test_reader_keeps_the_same_idle_steps_every_load(tmp_path):
     picks = []
     for _ in range(2):
         d = Dataset(str(tmp_path))
-        d.load(100, (90, 160), keep_idle=0.25)
+        d.load((90, 160), keep_idle=0.25)
         picks.append(d.joint_pos_memory[:d.mem_ctr, 0])  # joint 0 is the step number in fill()
     assert len(picks[0]) == 10 + 10
     assert (picks[0][:10] == np.arange(10)).all()
@@ -140,14 +140,14 @@ def test_nan_joint_names_the_shard(tmp_path):
     fill(s, [MOVE], joint_pos=[np.nan, 1, 2, 3, 4, 0.5])
     path = s.save()
     with pytest.raises(ValueError, match=path.split('/')[-1]):
-        Dataset(str(tmp_path)).load(10, (90, 160))
+        Dataset(str(tmp_path)).load((90, 160))
 
 
 def test_reader_rejects_franka_shard(tmp_path):
     (tmp_path / 'x').mkdir()
     np.savez(tmp_path / 'x' / 'shard_old.npz', schema_version=2, action=np.zeros((1, 9)))
     with pytest.raises(ValueError, match='marty-1'):
-        Dataset(str(tmp_path)).load(10, (90, 160))
+        Dataset(str(tmp_path)).load((90, 160))
 
 
 def with_phrases(tmp_path):
@@ -156,7 +156,7 @@ def with_phrases(tmp_path):
     s.save()
     d = Dataset(str(tmp_path))
     d.set_phrases('pick_up_the_red_cup', ["Grab the red cup", "Lift the red cup"], ["Take the red cup"])
-    d.load(100, (90, 160))
+    d.load((90, 160))
     return d
 
 
@@ -206,5 +206,17 @@ def test_joint_offset_is_per_batch_and_never_changes_the_data(tmp_path):
 
 def test_load_again_replaces_what_was_loaded(tmp_path):
     d = loaded(tmp_path, [MOVE] * 5)
-    d.load(100, (90, 160))
+    d.load((90, 160))
     assert d.mem_ctr == 5
+
+
+def test_load_sizes_buffers_to_exact_step_count(tmp_path):
+    d = loaded(tmp_path, [MOVE] * 5 + [IDLE] * 4, keep_idle=0.5)
+    assert d.mem_ctr == d.mem_size == 7
+    assert d.camera_scene_memory.shape == (7, 90, 160, 3)
+    assert len(d.action_memory) == 7
+
+    empty = Dataset(str(tmp_path / 'empty'))
+    empty.load((90, 160))
+    assert empty.mem_ctr == empty.mem_size == 0
+    assert empty.camera_scene_memory.shape == (0, 90, 160, 3)

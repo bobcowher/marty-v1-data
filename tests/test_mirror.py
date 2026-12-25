@@ -11,7 +11,8 @@ def loaded(root, task='pick up the cup', n=40):
     """A Dataset holding one long episode of random frames, joints and actions, everything usable."""
     rng = np.random.default_rng(0)
     d = Dataset(str(root))
-    d.load(n, (90, W))   # an empty root: buffers sized, nothing read
+    d._allocate(n, (90, W))
+    d.loaded = True
     d.camera_scene_memory[:] = rng.integers(0, 256, d.camera_scene_memory.shape, dtype=np.uint8)
     d.joint_pos_memory[:] = rng.uniform(1, 40, d.joint_pos_memory.shape)
     d.action_memory[:] = rng.uniform(0.1, 1, d.action_memory.shape)

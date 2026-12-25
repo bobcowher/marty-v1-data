@@ -7,7 +7,8 @@ from marty_v1_data.dataset import Dataset
 def buffer(frames, root):
     """A Dataset holding frames as one long episode, everything usable."""
     d = Dataset(str(root))
-    d.load(len(frames), frames.shape[1:3])   # an empty root: buffers sized, nothing read
+    d._allocate(len(frames), frames.shape[1:3])
+    d.loaded = True
     d.camera_scene_memory[:] = frames
     d.task_description_memory[:] = 'task'
     d.episode_end_memory[:] = len(frames)

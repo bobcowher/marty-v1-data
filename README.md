@@ -24,7 +24,7 @@ ds.phrases(task) / ds.set_phrases(task, train, eval)
 ds.rename_task(task, "New phrase")          # relabels the demos; merges if the phrase is an existing task
 shard = ds.new_shard("Pick up the cup", max_size, control_hz=20, ...)   # a DatasetShard: store() steps, then save()
 
-ds.load(max_size, image_size=(180, 320), keep_idle=0.0)                 # read every demo into memory
+ds.load(image_size=(180, 320), keep_idle=0.0)                           # read every demo into memory
 ds.sample_batch(batch, chunk_size, augment=False, joint_offset=0.0, vary_phrases=True, mirror=False)
 ```
 
@@ -56,7 +56,7 @@ From the repo root, `dataset` is a symlink to `/data/datasets/marty-v1`. Each sh
 
 ### Reader
 
-`load(max_size, image_size=(180, 320))`, then `sample_batch(batch, chunk_size)`, returning franka-kitchen-data's tuple. Its options only randomize the batch; the loaded data never changes.
+`load(image_size=(180, 320))`, then `sample_batch(batch, chunk_size)`, returning franka-kitchen-data's tuple. Its options only randomize the batch; the loaded data never changes.
 
 - Frames are never cropped. Reductions are whole-number ratios of 360x640 only: (180, 320), (90, 160), (72, 128), (45, 80), (36, 64). `resize_vlm` is the one fractional path, for a pretrained model's input size.
 - `load(..., keep_idle=0.0)` keeps that fraction (0 to 1) of each shard's idle steps, picked at random but the same every load. The default drops them all, so training data has no stretches of standing still. Done steps are always kept.

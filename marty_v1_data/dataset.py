@@ -304,22 +304,34 @@ class Dataset:
                  'seconds': sum(t['seconds'] for t in tasks), 'bytes': sum(t['bytes'] for t in tasks)}
         return {'total': total, 'tasks': tasks}
 
-    def load(self, max_size, image_size, keep_idle=0.0):
-        """Read every demo into memory for training, frames reduced to image_size = (height, width),
-        keeping keep_idle (0 to 1) of each shard's idle steps. Replaces anything loaded before."""
-        if not 0.0 <= keep_idle <= 1.0:
-            raise ValueError(f"keep_idle must be between 0 and 1, got {keep_idle}")
-        self.mem_size = max_size
+    def _allocate(self, size, image_size):
+        """Allocate in-memory buffers for exactly size steps at image_size = (height, width)."""
+        self.mem_size = size
         self.mem_ctr = 0
         self.image_size = tuple(image_size)
-        self.camera_scene_memory = np.zeros((max_size, *self.image_size, 3), np.uint8)
-        self.joint_pos_memory = np.zeros((max_size, N_JOINTS), np.float32)
-        self.action_memory = np.zeros((max_size, N_ACTIONS))
-        self.terminal_memory = np.zeros(max_size, bool)
-        self.task_description_memory = np.zeros(max_size, dtype=object)
-        self.episode_end_memory = np.zeros(max_size, np.int64)
-        self.action_ok_memory = np.ones(max_size, bool)
+        self.camera_scene_memory = np.zeros((size, *self.image_size, 3), np.uint8)
+        self.joint_pos_memory = np.zeros((size, N_JOINTS), np.float32)
+        self.action_memory = np.zeros((size, N_ACTIONS))
+        self.terminal_memory = np.zeros(size, bool)
+        self.task_description_memory = np.zeros(size, dtype=object)
+        self.episode_end_memory = np.zeros(size, np.int64)
+        self.action_ok_memory = np.ones(size, bool)
         self.train_phrases = {}  # description -> phrases(task)['train'], for sample_batch
+
+    def load(self, image_size=(180, 320), keep_idle=0.0):
+        """Read every demo into memory for training, frames reduced to image_size = (height, width),
+        keeping keep_idle (0 to 1) of each shard's idle steps. Sizes buffers to the dataset; replaces
+        anything loaded before."""
+        if not 0.0 <= keep_idle <= 1.0:
+            raise ValueError(f"keep_idle must be between 0 and 1, got {keep_idle}")
+
+        def kept_count(filename):  # metadata only, no JPEG decode
+            with np.load(filename) as z:
+                if 'schema_version' not in z.files or str(z['schema_version']) != SCHEMA_VERSION:
+                    raise ValueError(f"{filename} is not a {SCHEMA_VERSION} shard")
+                idle = z['idle'] & ~z['done']
+                n_idle = int(idle.sum())
+                return len(idle) - n_idle + int(round(keep_idle * n_idle))
 
         def read(filename):  # one shard, run on the thread pool
             with np.load(filename) as z:
@@ -342,10 +354,12 @@ class Dataset:
 
         files = sorted(glob.glob(os.path.join(self.root, '**', '*.npz'), recursive=True))
         with ThreadPoolExecutor(WORKERS) as pool:
+            total = sum(pool.map(kept_count, files))
+            self._allocate(total, image_size)
             for filename, camera, data in pool.map(read, files):
                 end = self.mem_ctr + len(camera)
                 if end > self.mem_size:
-                    raise ValueError(f"{self.root} holds more than max_size={self.mem_size} steps; raise it")
+                    raise ValueError(f"{self.root} grew during load past {self.mem_size} steps")
                 i = slice(self.mem_ctr, end)
                 description = data['task_description']
                 self.camera_scene_memory[i] = camera
