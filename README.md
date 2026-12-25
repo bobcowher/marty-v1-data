@@ -25,7 +25,7 @@ ds.rename_task(task, "New phrase")          # relabels the demos; merges if the 
 shard = ds.new_shard("Pick up the cup", max_size, control_hz=20, ...)   # a DatasetShard: store() steps, then save()
 
 ds.load(image_size=(180, 320), keep_idle=0.0)                           # read every demo into memory
-ds.sample_batch(batch, chunk_size, augment=False, joint_offset=0.0, vary_phrases=True, mirror=False)
+ds.sample_batch(batch, chunk_size, augment=False, joint_offset=0.0, vary_phrases=True, mirror=False, task_power=1.0)
 ```
 
 `Dataset.task_slug(text)` gives the folder a task description records into, and `Dataset.decode_frames(shard)` decodes an opened shard's frames.

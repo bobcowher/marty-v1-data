@@ -317,6 +317,7 @@ class Dataset:
         self.episode_end_memory = np.zeros(size, np.int64)
         self.action_ok_memory = np.ones(size, bool)
         self.train_phrases = {}  # description -> phrases(task)['train'], for sample_batch
+        self._usable_by_task = None  # list of usable-row arrays per task, precomputed in load()
 
     def load(self, image_size=(180, 320), keep_idle=0.0):
         """Read every demo into memory for training, frames reduced to image_size = (height, width),
@@ -374,21 +375,42 @@ class Dataset:
                 self.episode_end_memory[i] = end
                 self.action_ok_memory[i] = ~(data['done'] | data['exclude_action'] | ~data['link_ok'])
                 self.mem_ctr = end
+        usable = np.flatnonzero(self.action_ok_memory[:self.mem_ctr] | self.terminal_memory[:self.mem_ctr])
+        if len(usable):
+            _, inv = np.unique(self.task_description_memory[usable], return_inverse=True)
+            self._usable_by_task = [usable[inv == k] for k in range(inv.max() + 1)]
+        else:
+            self._usable_by_task = []
         self.loaded = True
         print(f"Loaded {len(files)} shards from {self.root}, {self.mem_ctr} steps in all")
 
-    def sample_batch(self, batch_size, chunk_size=1, augment=False, joint_offset=0.0, vary_phrases=True, mirror=False):
+    def sample_batch(self, batch_size, chunk_size=1, augment=False, joint_offset=0.0, vary_phrases=True, mirror=False,
+                     task_power=1.0):
         """As franka-kitchen-data: (state, actions (B, chunk, 6), action_mask, task descriptions).
         The loaded data is never changed; each option randomizes only the batch:
           augment:      shift and colour-jitter each frame.
           joint_offset: add uniform noise of up to this much (a number, or one per joint) to the joint readings.
           vary_phrases: each sample's task text is a random training phrase for its task.
           mirror:       swap left and right in half the samples: the frame, and the base and spinner in
-                        the joints and actions. Never in a sample whose task text says left or right."""
+                        the joints and actions. Never in a sample whose task text says left or right.
+          task_power:   each sample picks a task with probability proportional to its usable steps to this power
+                        (mixed-task batches). 1.0 = uniform over steps; 0.5 = square-root; 0.0 = equal per task."""
         if not self.loaded:
             raise RuntimeError("nothing loaded: call load() first")
-        usable = self.action_ok_memory[:self.mem_ctr] | self.terminal_memory[:self.mem_ctr]
-        batch = np.random.choice(np.flatnonzero(usable), batch_size)
+        if task_power < 0:
+            raise ValueError(f"task_power must be >= 0, got {task_power}")
+        if task_power == 1.0:
+            usable = self.action_ok_memory[:self.mem_ctr] | self.terminal_memory[:self.mem_ctr]
+            batch = np.random.choice(np.flatnonzero(usable), batch_size)
+        else:
+            by_task = self._usable_by_task
+            if by_task is None:
+                rows = np.flatnonzero(self.action_ok_memory[:self.mem_ctr] | self.terminal_memory[:self.mem_ctr])
+                _, inv = np.unique(self.task_description_memory[rows], return_inverse=True)
+                by_task = [rows[inv == k] for k in range(inv.max() + 1)]
+            weights = np.array([len(r) for r in by_task], dtype=np.float64) ** task_power
+            chosen = np.random.choice(len(by_task), batch_size, p=weights / weights.sum())
+            batch = np.array([by_task[t][np.random.randint(len(by_task[t]))] for t in chosen])
         episode_end = self.episode_end_memory[batch][:, None]
         steps = batch[:, None] + np.arange(chunk_size)
         action_mask = steps < episode_end

@@ -220,3 +220,25 @@ def test_load_sizes_buffers_to_exact_step_count(tmp_path):
     empty.load((90, 160))
     assert empty.mem_ctr == empty.mem_size == 0
     assert empty.camera_scene_memory.shape == (0, 90, 160, 3)
+
+
+def test_task_power_weights_mixed_batches(tmp_path):
+    """Two tasks with a 9:1 step ratio: power 1 -> 90/10, power 0.5 -> 75/25, power 0 -> 50/50."""
+    ds = Dataset(str(tmp_path))
+    for task, n in [("Big task", 90), ("Small task", 10)]:
+        s = ds.new_shard(task, n, control_hz=20, gripper_present=True, calibration={},
+                         marty_commit='abc', data_commit='def')
+        fill(s, [MOVE] * n)
+        s.save()
+    ds.load((90, 160))
+
+    np.random.seed(0)
+    for power, expected_big in [(1.0, 0.90), (0.5, 0.75), (0.0, 0.50)]:
+        _, _, _, tasks = ds.sample_batch(4000, vary_phrases=False, task_power=power)
+        big_share = sum(t == "Big task" for t in tasks) / len(tasks)
+        assert abs(big_share - expected_big) < 0.03, f"power={power}: got {big_share:.3f}"
+        # Mixed batches: both tasks appear together in a single batch.
+        assert set(tasks) == {"Big task", "Small task"}
+
+    with pytest.raises(ValueError, match="task_power"):
+        ds.sample_batch(4, task_power=-0.5)
